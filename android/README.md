@@ -2,54 +2,72 @@
 
 电脑执行代码，手机遥控。不注册账号：电脑发邀请码，每台手机换发独立口令。
 
-## 电脑端（两个窗口都要开）
+## 快速开始
 
-窗口 1：
+### 1. 电脑端（两个窗口都要开）
+
+窗口 1 - 启动 HTTP 服务：
 ```bash
 cd /path/to/lingshu
 lingshu serve
 ```
 
-窗口 2（USB 连接时必需）：
+窗口 2 - USB 转发（插 USB 时必需）：
 ```bash
-cd /path/to/lingshu
 lingshu phone-link
 ```
 
-`phone-link` 把电脑 17820 端口转发到手机的 `127.0.0.1`。USB 断开后重新插上会自动恢复。
+电脑终端会打印 **6 位邀请码**（如 `A1B2C3`），保存在 `~/.lingshu/companion.json`。
 
-## 手机端配对
+### 2. 手机端
 
-1. IP：`127.0.0.1`（USB 连接时）或电脑的局域网 IP
-2. 端口：`17820`
-3. 邀请码：电脑 `serve` 打印的 6 位大写字母+数字
-4. 设备名称：可选，如"小明的手机"
+1. 用 Android Studio 构建安装，或下载 APK 安装
+2. 打开 App，填写配对信息：
+   - **IP**：`127.0.0.1`（USB 连接）或电脑局域网 IP
+   - **端口**：`17820`
+   - **邀请码**：电脑终端打印的 6 位
+   - **设备名称**：可选，如"小明的手机"
+3. 点击"配对"，成功后进入会话列表
 
-多人使用：同一邀请码，各自点配对，每台设备获得独立口令。撤销某台设备可编辑 `~/.lingshu/companion.json` 里的 `devices` 数组。
+### 3. 使用
 
-**办公室 Wi‑Fi 注意**：公司网络通常隔离设备，不要填电脑的 10.x / 192.168 地址，除非你确认能互通（个人热点或 Tailscale）。推荐用 USB + `127.0.0.1`。
+- **新建会话**：点击右下角 `+` 按钮
+- **发送任务**：点击会话 → 底部输入框输入任务 → 发送
+- **查看输出**：会话详情页自动刷新工具调用和输出
+- **批准命令**：危险命令会弹窗，点击"批准"或"拒绝"
+- **退出配对**：会话列表右上角退出图标
 
-## 当前实现（v0.4.0）
+**注意**：办公室 Wi-Fi 通常隔离设备，推荐用 USB + `127.0.0.1`。
 
-v0.4.0 提供：
-- ✅ **电脑端完整实现**：`lingshu serve` HTTP 服务 + 配对、会话、事件流、审批
-- ✅ **phone-link 实现**：自动保活 `adb reverse`
-- ✅ **Android 应用脚手架**：Kotlin + Jetpack Compose，可构建安装
-  - 配对界面（UI 完成，逻辑待接入 HTTP API）
-  - 会话列表占位页面
+## 功能特性（v0.4.0+）
 
-**待完善功能**（后续版本）：
-- 完整的 HTTP 客户端集成（配对、会话、实时事件）
-- 任务输入与发送
-- 实时工具输出展示
-- 危险命令批准弹窗
-- 模型切换
+### ✅ 已实现
 
-当前版本可以构建并安装到手机，查看界面设计。实际配对和会话功能将在下一迭代实现。
+- **配对机制**：IP/端口/邀请码，获取独立 token
+- **会话管理**：创建会话、列表展示、实时状态
+- **任务执行**：发送任务给电脑端 Agent，查看执行过程
+- **长轮询事件流**：自动获取工具调用、输出、错误等实时事件
+- **命令审批**：危险命令（如删除文件、git reset）弹窗确认
+- **中文 UI**：Material 3 设计，深色主题
+- **状态展示**：电脑 IP、模型、工作目录、会话状态
+
+### 🔄 技术栈
+
+- **语言**：Kotlin
+- **UI**：Jetpack Compose + Material 3
+- **网络**：Retrofit + OkHttp + Gson
+- **架构**：MVVM（ViewModel + StateFlow）
+- **存储**：SharedPreferences（配对信息持久化）
 
 ## 开发
 
-需要 Android Studio Hedgehog (2023.1.1) 或更新版本，Android SDK 24+ (Android 7.0+)。
+### 环境要求
+
+- Android Studio Hedgehog (2023.1.1) 或更新版本
+- Android SDK 24+ (Android 7.0+)
+- JDK 17
+
+### 构建步骤
 
 ```bash
 # 在 Android Studio 中：
@@ -59,23 +77,119 @@ v0.4.0 提供：
 # 4. Run > Run 'app'
 ```
 
-**构建 APK**：
+### 命令行构建
+
 ```bash
 cd android
+
+# 调试版本
 ./gradlew assembleDebug
 # APK 位于 app/build/outputs/apk/debug/app-debug.apk
+
+# 安装到手机
+./gradlew installDebug
 ```
 
-## 架构
+## 架构说明
 
 ```
-MainActivity.kt
-  ├─ PairingScreen    配对界面（输入 IP/端口/邀请码）
-  └─ SessionsScreen   会话列表（占位）
+src/main/java/com/lingshu/
+├── MainActivity.kt                主 Activity + 导航
+├── api/
+│   ├── ApiModels.kt              数据模型（请求/响应）
+│   ├── LingshuApi.kt             Retrofit 接口定义
+│   └── ApiClient.kt              API 客户端（OkHttp + 认证）
+├── data/
+│   └── PreferencesManager.kt     配对信息持久化
+├── repository/
+│   └── LingshuRepository.kt      数据仓库（API 调用封装）
+└── viewmodel/
+    ├── PairingViewModel.kt       配对页 ViewModel
+    ├── SessionsViewModel.kt      会话列表 ViewModel
+    └── SessionDetailViewModel.kt 会话详情 ViewModel（长轮询）
 ```
 
-后续将添加：
-- `LingshuApi.kt` - Retrofit HTTP 客户端
-- `SessionDetailScreen.kt` - 会话详情与工具输出
-- `ApprovalDialog.kt` - 命令批准对话框
-- `SettingsScreen.kt` - 模型切换
+### UI 页面
+
+- **PairingScreen**：配对页（IP/端口/邀请码输入）
+- **SessionsScreen**：会话列表（状态展示、新建会话、退出）
+- **SessionDetailScreen**：会话详情（事件流、任务输入、审批弹窗）
+
+### 长轮询实现
+
+```kotlin
+// SessionDetailViewModel.kt
+repository.observeEvents(threadId)
+    .collect { newEvents ->
+        // 自动追加新事件
+        // 检测 approval 事件并弹窗
+    }
+```
+
+每次请求 `/v1/threads/{id}/events?after={lastId}`，服务端最多阻塞 25 秒，有新事件立即返回。
+
+## API 对接
+
+App 对接的 HTTP API（由 `lingshu serve` 提供）：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/v1/pair` | 配对（邀请码 → token） |
+| GET | `/v1/status` | 获取状态（模型、工作目录） |
+| GET | `/v1/threads` | 会话列表 |
+| POST | `/v1/threads` | 创建会话 |
+| GET | `/v1/threads/{id}` | 会话详情 |
+| POST | `/v1/threads/{id}/messages` | 发送任务 |
+| GET | `/v1/threads/{id}/events?after={id}` | 长轮询事件（≤25s） |
+| POST | `/v1/approvals/{id}` | 响应审批 |
+| PATCH | `/v1/settings` | 修改模型 |
+
+**认证**：请求头 `X-Lingshu-Token: <配对时获得的 token>`
+
+## 故障排查
+
+### 配对失败
+
+- 检查电脑端 `lingshu serve` 是否正在运行
+- USB 连接时检查 `lingshu phone-link` 是否运行
+- 检查 IP/端口是否正确（USB 用 `127.0.0.1:17820`）
+- 检查邀请码是否正确（6 位大写字母+数字）
+
+### 会话列表加载失败
+
+- 检查配对是否有效（右上角退出重新配对）
+- 检查电脑端服务是否正常
+- 查看 Logcat 日志（`com.lingshu` 标签）
+
+### 长轮询不工作
+
+- 确认网络连接稳定
+- Logcat 检查 OkHttp 日志（readTimeout 应为 30s）
+- 检查电脑端防火墙是否阻止 17820 端口
+
+## 安全说明
+
+- **配对 token 存储**：SharedPreferences，明文保存在应用私有目录（需 root 才能访问）
+- **网络传输**：HTTP 明文（局域网内），公网部署建议 HTTPS + 反向代理
+- **权限**：仅需 `INTERNET` 权限，不访问文件、相机、位置等
+- **数据隔离**：每台设备独立 token，撤销配对清除本地 token
+
+## 多人使用
+
+同一邀请码可配对多台手机，每台获得独立 token。
+
+**撤销某台设备**：
+```bash
+# 编辑电脑端配对文件
+vi ~/.lingshu/companion.json
+# 删除 devices 数组中对应设备的条目
+```
+
+## 贡献
+
+欢迎提交 Issue 和 PR！
+
+- 优化 UI/UX
+- 添加单元测试
+- 增加功能（如文件预览、历史搜索）
+- 修复 bug

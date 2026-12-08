@@ -3,16 +3,34 @@ package com.lingshu
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.lingshu.api.ApprovalInfo
+import com.lingshu.api.ThreadEvent
+import com.lingshu.api.ThreadSummary
+import com.lingshu.data.PreferencesManager
+import com.lingshu.repository.LingshuRepository
+import com.lingshu.viewmodel.*
+import java.text.SimpleDateFormat
+import java.util.*
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -33,10 +51,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun LingshuTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = MaterialTheme.colorScheme.primary,
-            secondary = MaterialTheme.colorScheme.secondary,
-        ),
+        colorScheme = darkColorScheme(),
         content = content
     )
 }
@@ -44,140 +59,563 @@ fun LingshuTheme(content: @Composable () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LingshuApp() {
+    val context = LocalContext.current
+    val prefsManager = remember { PreferencesManager(context) }
     val navController = rememberNavController()
+    
+    val startDestination = if (prefsManager.isPaired) "sessions" else "pairing"
+    
+    NavHost(
+        navController = navController,
+        startDestination = startDestination
+    ) {
+        composable("pairing") {
+            PairingScreen(
+                prefsManager = prefsManager,
+                onPaired = { 
+                    navController.navigate("sessions") {
+                        popUpTo("pairing") { inclusive = true }
+                    }
+                }
+            )
+        }
+        composable("sessions") {
+            SessionsScreen(
+                navController = navController,
+                prefsManager = prefsManager,
+                onLogout = {
+                    navController.navigate("pairing") {
+                        popUpTo("sessions") { inclusive = true }
+                    }
+                }
+            )
+        }
+        composable("session/{threadId}") { backStackEntry ->
+            val threadId = backStackEntry.arguments?.getString("threadId") ?: return@composable
+            SessionDetailScreen(
+                threadId = threadId,
+                navController = navController
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PairingScreen(
+    prefsManager: PreferencesManager,
+    onPaired: () -> Unit
+) {
+    val context = LocalContext.current
+    val repository = remember { LingshuRepository() }
+    val viewModel = remember { PairingViewModel(repository, prefsManager) }
+    val uiState by viewModel.uiState.collectAsState()
+    
+    var host by remember { mutableStateOf(prefsManager.host) }
+    var port by remember { mutableStateOf(prefsManager.port.toString()) }
+    var inviteCode by remember { mutableStateOf("") }
+    var deviceName by remember { mutableStateOf(prefsManager.deviceName ?: "Android 手机") }
+    
+    LaunchedEffect(uiState) {
+        if (uiState is PairingUiState.Success) {
+            onPaired()
+        }
+    }
     
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("灵枢") },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimary
-                )
+                title = { Text("灵枢") }
             )
         }
     ) { padding ->
-        NavHost(
-            navController = navController,
-            startDestination = "pairing",
-            modifier = Modifier.padding(padding)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            composable("pairing") {
-                PairingScreen(onPaired = { navController.navigate("sessions") })
-            }
-            composable("sessions") {
-                SessionsScreen()
-            }
-        }
-    }
-}
-
-@Composable
-fun PairingScreen(onPaired: () -> Unit) {
-    var host by remember { mutableStateOf("127.0.0.1") }
-    var port by remember { mutableStateOf("17820") }
-    var inviteCode by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf("Android 手机") }
-    var status by remember { mutableStateOf("") }
-    
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = "配对电脑端灵枢",
-            style = MaterialTheme.typography.headlineMedium,
-            modifier = Modifier.padding(bottom = 32.dp)
-        )
-        
-        OutlinedTextField(
-            value = host,
-            onValueChange = { host = it },
-            label = { Text("电脑 IP") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        
-        Spacer(modifier = Modifier.height(16.dp))
-        
-        OutlinedTextField(
-            value = port,
-            onValueChange = { port = it },
-            label = { Text("端口") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        
-        Spacer(modifier = Modifier.height(16.dp))
-        
-        OutlinedTextField(
-            value = inviteCode,
-            onValueChange = { inviteCode = it.uppercase() },
-            label = { Text("邀请码（6 位）") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        
-        Spacer(modifier = Modifier.height(16.dp))
-        
-        OutlinedTextField(
-            value = deviceName,
-            onValueChange = { deviceName = it },
-            label = { Text("设备名称") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        
-        Spacer(modifier = Modifier.height(32.dp))
-        
-        Button(
-            onClick = {
-                status = "配对功能将在后续版本实现"
-                // TODO: 实现配对逻辑
-                // onPaired()
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("配对")
-        }
-        
-        if (status.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = status,
-                color = MaterialTheme.colorScheme.error,
-                textAlign = TextAlign.Center
+                text = "配对电脑端灵枢",
+                style = MaterialTheme.typography.headlineMedium,
+                modifier = Modifier.padding(bottom = 32.dp)
+            )
+            
+            OutlinedTextField(
+                value = host,
+                onValueChange = { host = it },
+                label = { Text("电脑 IP") },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            )
+            
+            Spacer(modifier = Modifier.height(16.dp))
+            
+            OutlinedTextField(
+                value = port,
+                onValueChange = { port = it },
+                label = { Text("端口") },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            )
+            
+            Spacer(modifier = Modifier.height(16.dp))
+            
+            OutlinedTextField(
+                value = inviteCode,
+                onValueChange = { inviteCode = it.uppercase() },
+                label = { Text("邀请码（6 位）") },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            )
+            
+            Spacer(modifier = Modifier.height(16.dp))
+            
+            OutlinedTextField(
+                value = deviceName,
+                onValueChange = { deviceName = it },
+                label = { Text("设备名称") },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            )
+            
+            Spacer(modifier = Modifier.height(32.dp))
+            
+            Button(
+                onClick = {
+                    viewModel.pair(host, port, inviteCode, deviceName)
+                },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (uiState is PairingUiState.Loading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Text("配对")
+                }
+            }
+            
+            if (uiState is PairingUiState.Error) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = (uiState as PairingUiState.Error).message,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center
+                )
+            }
+            
+            Spacer(modifier = Modifier.height(32.dp))
+            
+            Text(
+                text = "使用 USB 连接时填写 127.0.0.1，\n需同时运行 lingshu phone-link",
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
         }
-        
-        Spacer(modifier = Modifier.height(32.dp))
-        
-        Text(
-            text = "使用 USB 连接手机时填写 127.0.0.1，\n需同时运行 lingshu phone-link",
-            style = MaterialTheme.typography.bodySmall,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionsScreen(
+    navController: NavController,
+    prefsManager: PreferencesManager,
+    onLogout: () -> Unit
+) {
+    val repository = remember { LingshuRepository() }
+    val viewModel = remember { SessionsViewModel(repository) }
+    val uiState by viewModel.uiState.collectAsState()
+    val status by viewModel.status.collectAsState()
+    
+    var showLogoutDialog by remember { mutableStateOf(false) }
+    
+    LaunchedEffect(Unit) {
+        viewModel.loadSessions()
+    }
+    
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("灵枢会话") },
+                actions = {
+                    IconButton(onClick = { viewModel.loadSessions() }) {
+                        Icon(Icons.Default.Refresh, "刷新")
+                    }
+                    IconButton(onClick = { showLogoutDialog = true }) {
+                        Icon(Icons.Default.ExitToApp, "退出")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { viewModel.createSession() }) {
+                Icon(Icons.Default.Add, "新建会话")
+            }
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            // 状态卡片
+            status?.let { st ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text("电脑: ${st.host}", style = MaterialTheme.typography.bodyMedium)
+                        Text("模型: ${st.model}", style = MaterialTheme.typography.bodyMedium)
+                        Text("工作目录: ${st.workdir}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            
+            when (val state = uiState) {
+                is SessionsUiState.Loading -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+                is SessionsUiState.Empty -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                Icons.Default.Forum,
+                                contentDescription = null,
+                                modifier = Modifier.size(64.dp),
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                "暂无会话\n点击 + 创建新会话",
+                                textAlign = TextAlign.Center,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                    }
+                }
+                is SessionsUiState.Success -> {
+                    LazyColumn {
+                        items(state.threads) { thread ->
+                            ThreadListItem(
+                                thread = thread,
+                                onClick = {
+                                    navController.navigate("session/${thread.id}")
+                                }
+                            )
+                        }
+                    }
+                }
+                is SessionsUiState.Error -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                state.message,
+                                color = MaterialTheme.colorScheme.error,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(onClick = { viewModel.loadSessions() }) {
+                                Text("重试")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    if (showLogoutDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogoutDialog = false },
+            title = { Text("退出配对") },
+            text = { Text("确认要清除配对信息并退出吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    prefsManager.clearPairing()
+                    showLogoutDialog = false
+                    onLogout()
+                }) {
+                    Text("确认")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutDialog = false }) {
+                    Text("取消")
+                }
+            }
         )
     }
 }
 
 @Composable
-fun SessionsScreen() {
-    Column(
+fun ThreadListItem(thread: ThreadSummary, onClick: () -> Unit) {
+    Card(
         modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = thread.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                StatusBadge(thread.status)
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = formatTimestamp(thread.createdAt),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+            )
+        }
+    }
+}
+
+@Composable
+fun StatusBadge(status: String) {
+    val (text, color) = when (status) {
+        "idle" -> "空闲" to MaterialTheme.colorScheme.secondary
+        "running" -> "运行中" to MaterialTheme.colorScheme.primary
+        "waiting_approval" -> "待批准" to MaterialTheme.colorScheme.tertiary
+        "error" -> "错误" to MaterialTheme.colorScheme.error
+        else -> status to MaterialTheme.colorScheme.onSurface
+    }
+    
+    Surface(
+        color = color.copy(alpha = 0.2f),
+        shape = MaterialTheme.shapes.small
     ) {
         Text(
-            text = "会话列表",
-            style = MaterialTheme.typography.headlineMedium
-        )
-        Spacer(modifier = Modifier.height(32.dp))
-        Text(
-            text = "会话管理功能将在后续版本实现",
-            style = MaterialTheme.typography.bodyLarge,
-            textAlign = TextAlign.Center
+            text = text,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = color
         )
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionDetailScreen(
+    threadId: String,
+    navController: NavController
+) {
+    val repository = remember { LingshuRepository() }
+    val viewModel = remember { SessionDetailViewModel(repository, threadId) }
+    val uiState by viewModel.uiState.collectAsState()
+    val events by viewModel.events.collectAsState()
+    val pendingApprovals by viewModel.pendingApprovals.collectAsState()
+    
+    var messageText by remember { mutableStateOf("") }
+    
+    LaunchedEffect(Unit) {
+        viewModel.loadDetail()
+    }
+    
+    // 显示审批对话框
+    pendingApprovals.firstOrNull()?.let { approval ->
+        ApprovalDialog(
+            approval = approval,
+            onApprove = { viewModel.resolveApproval(approval.id, true) },
+            onReject = { viewModel.resolveApproval(approval.id, false) }
+        )
+    }
+    
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        (uiState as? DetailUiState.Success)?.detail?.title ?: "会话详情"
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = { navController.navigateUp() }) {
+                        Icon(Icons.Default.ArrowBack, "返回")
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = messageText,
+                    onValueChange = { messageText = it },
+                    placeholder = { Text("输入任务...") },
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                IconButton(
+                    onClick = {
+                        if (messageText.isNotBlank()) {
+                            viewModel.sendMessage(messageText)
+                            messageText = ""
+                        }
+                    },
+                    enabled = messageText.isNotBlank()
+                ) {
+                    Icon(Icons.Default.Send, "发送")
+                }
+            }
+        }
+    ) { padding ->
+        when (val state = uiState) {
+            is DetailUiState.Loading -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+            is DetailUiState.Success -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    items(events) { event ->
+                        EventItem(event)
+                    }
+                }
+            }
+            is DetailUiState.Error -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            state.message,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = { viewModel.loadDetail() }) {
+                            Text("重试")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EventItem(event: ThreadEvent) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = formatEventKind(event.kind),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = formatEventPayload(event.payload),
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text(
+                text = formatTimestamp(event.ts),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+            )
+        }
+    }
+}
+
+@Composable
+fun ApprovalDialog(
+    approval: ApprovalInfo,
+    onApprove: () -> Unit,
+    onReject: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onReject,
+        icon = { Icon(Icons.Default.Warning, "警告") },
+        title = { Text("需要批准") },
+        text = {
+            Text(approval.reason)
+        },
+        confirmButton = {
+            Button(onClick = onApprove) {
+                Text("批准")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onReject) {
+                Text("拒绝")
+            }
+        }
+    )
+}
+
+fun formatEventKind(kind: String): String = when (kind) {
+    "user" -> "用户消息"
+    "tool" -> "工具调用"
+    "tool_result" -> "工具结果"
+    "assistant" -> "助手回复"
+    "approval" -> "需要批准"
+    "approval_resolved" -> "批准已响应"
+    "done" -> "完成"
+    "error" -> "错误"
+    "delta" -> "输出"
+    else -> kind
+}
+
+fun formatEventPayload(payload: Map<String, Any>): String {
+    return when {
+        payload.containsKey("text") -> payload["text"].toString()
+        payload.containsKey("name") -> "${payload["name"]}: ${payload.get("preview") ?: payload.get("output") ?: ""}"
+        payload.containsKey("message") -> payload["message"].toString()
+        payload.containsKey("reason") -> payload["reason"].toString()
+        else -> payload.toString()
+    }
+}
+
+fun formatTimestamp(ts: Double): String {
+    val date = Date((ts * 1000).toLong())
+    val sdf = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+    return sdf.format(date)
 }
