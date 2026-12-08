@@ -1,0 +1,7 @@
+# 灵枢配置示例：复制为 lingshu.toml 或 ~/.lingshu/config.toml
+model = "gpt-4o"
+base_url = "https://api.openai.com/v1"
+# workdir = "."
+confirm_shell = true
+save_sessions = false
+max_iterations = 20

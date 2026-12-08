@@ -12,7 +12,7 @@
 已修好边界条件，pytest 全部通过。
 ```
 
-## 功能（当前）
+## 功能（版本 0.3.0）
 
 - 交互 REPL（提示符 `灵枢>`）与一次性命令 `lingshu "任务"`
 - OpenAI 兼容 Chat Completions + 工具调用（可指向官方、Azure 反代、Ollama / vLLM 等）
@@ -20,7 +20,7 @@
 - Shell 在项目目录内执行；`rm -rf /` 等毁灭性命令直接拒绝；删除/硬重置等需确认
 - 日志与会话记录会脱敏，避免把 `.env` 密钥打到终端
 - `--mock` 与内置冒烟测试**不需要**真实 API Key
-- 安卓同伴 App：`lingshu serve` + 局域网配对口令；会话列表、实时事件、切换模型、批准/拒绝危险命令
+- 安卓同伴 App：`lingshu serve` + 局域网配对口令；会话列表、实时事件、切换模型、批准/拒绝危险命令（v0.4.0 计划实现）
 
 ## 环境要求
 
@@ -29,23 +29,22 @@
 
 ## 安装
 
-```powershell
-cd E:\lingshu
+```bash
+# 克隆仓库
+git clone https://github.com/yangweijie-ywj/lingshu.git
+cd lingshu
+
+# 创建虚拟环境并安装
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -e .
+
+# 验证安装
+lingshu --version
+python -m lingshu.smoke
 ```
 
 Windows 终端若中文乱码，可先执行 `chcp 65001`，或在 Windows Terminal 中使用 UTF-8。灵枢启动时也会尽量把标准输出切到 UTF-8。
-
-Unix / macOS：
-
-```bash
-cd /path/to/lingshu
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
 
 ## 配置
 
@@ -65,14 +64,15 @@ model = "gpt-4o"
 base_url = "https://api.openai.com/v1"
 confirm_shell = true
 save_sessions = false
+max_iterations = 20
 ```
 
 本地兼容端点示例：
 
-```powershell
-$env:LINGSHU_API_KEY = "ollama"
-$env:LINGSHU_BASE_URL = "http://127.0.0.1:11434/v1"
-$env:LINGSHU_MODEL = "qwen2.5-coder"
+```bash
+export LINGSHU_API_KEY="ollama"
+export LINGSHU_BASE_URL="http://127.0.0.1:11434/v1"
+export LINGSHU_MODEL="qwen2.5-coder"
 lingshu "给这个仓库加一个 README 章节"
 ```
 
@@ -80,7 +80,7 @@ lingshu "给这个仓库加一个 README 章节"
 
 ## 使用
 
-```powershell
+```bash
 # 交互
 lingshu
 # 或
@@ -88,7 +88,7 @@ python -m lingshu
 
 # 一次性
 lingshu "修复 foo.py 里的 bug"
-lingshu -w D:\my-project "补测试"
+lingshu -w /path/to/project "补测试"
 
 # 不连网演示（脚本化模型）
 lingshu --mock "写一个 hello"
@@ -104,20 +104,21 @@ REPL 内命令：`/help` `/config` `/tools` `/clear` `/exit`
 
 ## 安卓 App（Codex 同伴模式）
 
+> 计划在 v0.4.0 实现完整功能。当前版本提供命令占位。
+
 Codex 手机端的核心是：**电脑执行，手机遥控**。灵枢同样拆成两段：
 
 1. 电脑保持唤醒，开两个窗口：
 
-```powershell
-cd E:\lingshu
-python -m lingshu serve
-# 另一个窗口（USB 连着手机时必须开着，断了会自动恢复转发）
-python -m lingshu phone-link
+```bash
+# 窗口 1：启动 HTTP 服务
+lingshu serve
+
+# 窗口 2：USB 连着手机时必须开着，断了会自动恢复转发
+lingshu phone-link
 ```
 
 终端打印 **6 位邀请码**（会保存在用户目录，重启不变）。App 里填 `127.0.0.1`、`17820`、邀请码。每人用自己的手机配对一次，会生成独立口令，**不用注册登录**。
-
-办公室网通常隔离设备，不要用电脑的 10.x IP。多人用法：把邀请码发给同事，他们各自配对到这台电脑；或每人在自己电脑上跑 `serve`（代码和密钥仍留在各自机器）。
 
 2. 用 Android Studio 打开 `android/` 安装，或使用已安装的灵枢 App。
 
@@ -125,12 +126,41 @@ App 可以：浏览会话、发任务、看输出、批准命令、换模型。�
 
 详见 `android/README.md`。
 
-## 开发与冒烟
+## 云端模式（lingshu cloud）
 
-```powershell
+> 计划在 v0.4.0 实现完整功能。当前版本提供命令占位。
+
+用户自配模型 Key，账号数据存服务器上的 SQLite，工作目录按用户隔离。
+
+```bash
+pip install -e ".[cloud]"
+export LINGSHU_SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+lingshu cloud --host 127.0.0.1 --port 17800
+```
+
+功能包括：
+- `POST /api/auth/register` / `POST /api/auth/login`：邮箱注册与登录，返回 JWT（7 天）
+- `GET /api/me`：当前用户
+- `GET` / `PUT /api/model-config`：配置自己的模型接口（Key 用 AES-GCM 加密落库，接口只返回掩码）
+- `POST /api/tasks`：提交任务，服务端用该用户的 Key 运行 Agent
+- GitHub OAuth 集成，支持自动克隆仓库、创建分支、开 PR
+- Docker 沙箱隔离（可选）
+
+详见 `.env.example` 配置说明。
+
+## 开发与测试
+
+```bash
+# 安装开发依赖
 pip install -e ".[dev]"
+
+# 运行冒烟测试
 python -m lingshu.smoke
-python -m pytest
+
+# 运行单元测试
+pytest
+
+# 查看帮助
 lingshu --help
 ```
 
@@ -148,11 +178,15 @@ lingshu --help
 
 - 图形 IDE / VS Code 插件 / 完整 Cursor 克隆
 - 上架 Google Play；目前用 Android Studio 安装
-- 多 Agent、长期记忆、自动开 PR
-- 沙箱虚拟机 / 容器级隔离（目前是目录级 + 命令策略）
+- 多 Agent、长期记忆、自动开 PR（部分功能计划在 cloud 模式实现）
+- 沙箱虚拟机 / 完整容器级隔离（目前是目录级 + 命令策略；cloud 模式可选 Docker）
 - Anthropic 原生 Messages API（可用兼容网关）
 - 补全式「行内编辑」，目前是对话 + 整段补丁
 
 ## 名称
 
 **灵枢** / **lingshu** — 终端里的编程之枢。
+
+## 许可
+
+MIT License
