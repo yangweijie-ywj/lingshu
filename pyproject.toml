@@ -1,6 +1,6 @@
 [project]
 name = "lingshu"
-version = "0.3.0"
+version = "0.4.0"
 description = "灵枢 — 中文优先的终端 AI 编程助手（Codex CLI 风格）"
 readme = "README.md"
 requires-python = ">=3.11"

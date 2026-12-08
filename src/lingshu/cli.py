@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -211,9 +212,12 @@ def serve_cmd(
     mock: bool = typer.Option(False, "--mock", help="使用脚本模型，方便没有密钥时联调 App"),
 ) -> None:
     """启动局域网同伴服务，供安卓「灵枢」App 远程下任务、看进度、批准命令。"""
-    console = make_console()
-    print_hint(console, "serve 命令需要实现 hub 与 HTTP 服务，当前为占位实现。")
-    raise typer.Exit(1)
+    from lingshu.hub import LingshuHub
+    from lingshu.serve import serve_forever
+
+    settings = load_settings(workdir=workdir, model=model)
+    hub = LingshuHub(settings, mock=mock)
+    serve_forever(hub, host=host, port=port)
 
 
 @commands.command("cloud")
@@ -229,9 +233,33 @@ def cloud_cmd(
     ),
 ) -> None:
     """启动云端服务：账号注册登录、用户自配模型 Key、在服务器上执行任务。"""
+    import uvicorn
+
+    from lingshu.accounts import AccountStore
+    from lingshu.cloud import create_app
+
     console = make_console()
-    print_hint(console, "cloud 命令需要实现账号、任务、GitHub 集成，当前为占位实现。")
-    raise typer.Exit(1)
+    secret_key = os.environ.get("LINGSHU_SECRET_KEY", "")
+    if not secret_key:
+        print_error(console, "需要设置环境变量 LINGSHU_SECRET_KEY（至少 32 字节）")
+        raise typer.Exit(1)
+    if len(secret_key.encode("utf-8")) < 32:
+        print_error(console, "LINGSHU_SECRET_KEY 至少需要 32 字节")
+        raise typer.Exit(1)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "accounts.db"
+    work_root = data_dir / "workdirs"
+    work_root.mkdir(parents=True, exist_ok=True)
+    accounts = AccountStore(db_path, secret_key.encode("utf-8"))
+    app = create_app(accounts, root=work_root, mock=mock, sandbox=not no_sandbox)
+    console.print(f"[info]灵枢云端服务已启动[/info]")
+    console.print(f"  监听地址    {host}:{port}")
+    console.print(f"  数据目录    {data_dir}")
+    console.print(f"  沙箱        {'关闭' if no_sandbox else '开启（Docker）'}")
+    console.print(f"  模式        {'mock' if mock else '生产'}")
+    if not mock:
+        console.print("需要用户在设置中配置自己的模型 API Key。")
+    uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 @commands.command("phone-link")
@@ -240,9 +268,14 @@ def phone_link_cmd(
     interval: float = typer.Option(3.0, "--interval", help="重试 adb reverse 的间隔秒数"),
 ) -> None:
     """保持 adb reverse，让 USB 连接的手机通过 127.0.0.1 访问电脑上的 serve。"""
-    console = make_console()
-    print_hint(console, "phone-link 命令需要实现 adb reverse 保活，当前为占位实现。")
-    raise typer.Exit(1)
+    from lingshu.phone_link import keep_reverse
+
+    try:
+        keep_reverse(port=port, interval=interval)
+    except FileNotFoundError as exc:
+        console = make_console()
+        print_error(console, str(exc))
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":
