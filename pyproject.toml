@@ -1,0 +1,47 @@
+[project]
+name = "lingshu"
+version = "0.3.0"
+description = "灵枢 — 中文优先的终端 AI 编程助手（Codex CLI 风格）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "灵枢" }]
+keywords = ["lingshu", "ai", "cli", "coding-agent"]
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+cloud = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "argon2-cffi>=23.1.0",
+    "PyJWT>=2.8.0",
+    "cryptography>=42.0.0",
+]
+dev = [
+    "pytest>=8.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "argon2-cffi>=23.1.0",
+    "PyJWT>=2.8.0",
+    "cryptography>=42.0.0",
+]
+
+[project.scripts]
+lingshu = "lingshu.cli:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

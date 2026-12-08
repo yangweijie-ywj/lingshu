@@ -1,0 +1,82 @@
+"""Shell 安全策略：拒绝清单 + 需确认清单。"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+_DENY = [
+    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\*|$)", re.I),
+    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|\*|$)", re.I),
+    re.compile(r"rm\s+-rf\s+/", re.I),
+    re.compile(r"rm\s+-rf\s+/\*", re.I),
+    re.compile(r"rm\s+--no-preserve-root", re.I),
+    re.compile(r"mkfs(\.\w+)?\b", re.I),
+    re.compile(r"\bformat\s+[a-z]:", re.I),
+    re.compile(r"\bdd\s+.*\bof\s*=\s*/dev/", re.I),
+    re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*;\s*\}", re.I),
+    re.compile(r"\b(shutdown|reboot|halt|poweroff)\b", re.I),
+    re.compile(r"\bdiskpart\b", re.I),
+    re.compile(r"remove-item\s+.*(-recurse|-r)\b.*(\s|^)(c:\\|/)\s*$", re.I),
+    re.compile(r"remove-item\s+.*\s+-path\s+['\"]?(c:\\|/|/)['\"]?", re.I),
+    re.compile(r"del\s+/[sf]\s+[a-z]:\\?\s*$", re.I),
+    re.compile(r"del\s+/[sfq ]+\s*[a-z]:\\", re.I),
+    re.compile(r"rd\s+/s\s+.\\s*$", re.I),
+    re.compile(r"rd\s+/s\s+/q\s+[a-z]:\\", re.I),
+    re.compile(r"cipher\s+/w:", re.I),
+    re.compile(r"reg\s+delete\s+hk(lm|cu|cr)\\", re.I),
+    re.compile(r"\bsudo\s+rm\b", re.I),
+    re.compile(r">\s*/dev/sd[a-z]", re.I),
+    re.compile(r"\bcurl\b.+\|\s*(ba)?sh\b", re.I),
+    re.compile(r"\bwget\b.+\|\s*(ba)?sh\b", re.I),
+    re.compile(r"invoke-expression\s*\(.*download", re.I),
+    re.compile(r"iex\s*\(.*downloadstring", re.I),
+]
+
+_CONFIRM = [
+    re.compile(r"\brm\b", re.I),
+    re.compile(r"\brmdir\b", re.I),
+    re.compile(r"\bunlink\b", re.I),
+    re.compile(r"\bdel\b", re.I),
+    re.compile(r"\berase\b", re.I),
+    re.compile(r"remove-item\b", re.I),
+    re.compile(r"git\s+reset\s+--hard", re.I),
+    re.compile(r"git\s+clean\b", re.I),
+    re.compile(r"git\s+push\s+.*--force", re.I),
+    re.compile(r"git\s+push\s+-f\b", re.I),
+    re.compile(r"git\s+checkout\s+--\s", re.I),
+    re.compile(r"\bdrop\s+(table|database|schema)\b", re.I),
+    re.compile(r"\btruncate\s+table\b", re.I),
+    re.compile(r"\bdelete\s+from\b", re.I),
+    re.compile(r"chmod\s+-R\s+777", re.I),
+    re.compile(r"\bmkfs\b", re.I),
+    re.compile(r"pip\s+uninstall", re.I),
+    re.compile(r"npm\s+uninstall\s+-g", re.I),
+    re.compile(r"\bkill\s+-9\b", re.I),
+    re.compile(r"stop-process\b", re.I),
+    re.compile(r"\bformat-volume\b", re.I),
+]
+
+
+@dataclass(frozen=True)
+class ShellDecision:
+    allowed: bool
+    needs_confirm: bool
+    reason: str = ""
+
+
+def normalize_command(command: str) -> str:
+    return " ".join(command.strip().split())
+
+
+def inspect_shell(command: str) -> ShellDecision:
+    text = normalize_command(command)
+    if not text:
+        return ShellDecision(False, False, "空命令")
+    for pat in _DENY:
+        if pat.search(text):
+            return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {text}")
+    for pat in _CONFIRM:
+        if pat.search(text):
+            return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")
+    return ShellDecision(True, False, "")
