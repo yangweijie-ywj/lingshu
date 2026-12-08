@@ -12,7 +12,7 @@
 已修好边界条件，pytest 全部通过。
 ```
 
-## 功能（版本 0.3.0）
+## 功能（版本 0.4.0）
 
 - 交互 REPL（提示符 `灵枢>`）与一次性命令 `lingshu "任务"`
 - OpenAI 兼容 Chat Completions + 工具调用（可指向官方、Azure 反代、Ollama / vLLM 等）
@@ -20,7 +20,8 @@
 - Shell 在项目目录内执行；`rm -rf /` 等毁灭性命令直接拒绝；删除/硬重置等需确认
 - 日志与会话记录会脱敏，避免把 `.env` 密钥打到终端
 - `--mock` 与内置冒烟测试**不需要**真实 API Key
-- 安卓同伴 App：`lingshu serve` + 局域网配对口令；会话列表、实时事件、切换模型、批准/拒绝危险命令（v0.4.0 计划实现）
+- **安卓同伴 App**：`lingshu serve` + 局域网配对口令；会话列表、实时事件、切换模型、批准/拒绝危险命令
+- **云端模式**：`lingshu cloud` 多用户服务，账号注册/登录、用户自配模型 Key、GitHub OAuth、任务执行与 PR 创建
 
 ## 环境要求
 
@@ -104,49 +105,108 @@ REPL 内命令：`/help` `/config` `/tools` `/clear` `/exit`
 
 ## 安卓 App（Codex 同伴模式）
 
-> 计划在 v0.4.0 实现完整功能。当前版本提供命令占位。
-
 Codex 手机端的核心是：**电脑执行，手机遥控**。灵枢同样拆成两段：
 
-1. 电脑保持唤醒，开两个窗口：
+### 电脑端
+
+在电脑上打开两个终端窗口：
 
 ```bash
-# 窗口 1：启动 HTTP 服务
+# 窗口 1：启动 HTTP 服务（端口 17820）
 lingshu serve
+# 可选参数：--host 0.0.0.0 --port 17820 --mock
 
-# 窗口 2：USB 连着手机时必须开着，断了会自动恢复转发
+# 窗口 2：USB 连接时必需，保持 adb reverse 转发
 lingshu phone-link
+# 可选参数：--port 17820 --interval 3.0
 ```
 
-终端打印 **6 位邀请码**（会保存在用户目录，重启不变）。App 里填 `127.0.0.1`、`17820`、邀请码。每人用自己的手机配对一次，会生成独立口令，**不用注册登录**。
+**配对说明**：
+- `serve` 启动时打印 **6 位邀请码**（保存在 `~/.lingshu/companion.json`，重启不变）
+- 每台手机用邀请码配对后，获得独立的 token，**无需注册账号**
+- 多人使用：把邀请码发给同事，各自配对即可
+- 办公室 Wi-Fi 通常隔离设备，推荐用 USB + `127.0.0.1`；若局域网互通也可填电脑 IP
 
-2. 用 Android Studio 打开 `android/` 安装，或使用已安装的灵枢 App。
+### Android App
 
-App 可以：浏览会话、发任务、看输出、批准命令、换模型。不能在手机上直接改电脑文件。
+使用 Android Studio 打开 `android/` 目录构建并安装（需要 Android 7.0+）。
+
+**配对步骤**：
+1. IP：`127.0.0.1`（USB）或电脑局域网 IP
+2. 端口：`17820`
+3. 邀请码：电脑终端打印的 6 位
+4. 设备名称：可选，如"小明的手机"
+
+**v0.4.0 实现**：
+- ✅ HTTP 服务：配对、会话管理、事件流、命令审批
+- ✅ phone-link 自动保活
+- ✅ Android 应用脚手架（Kotlin + Compose）
+
+**后续迭代**：完整 HTTP 客户端、实时事件展示、任务输入、命令批准弹窗、模型切换。
 
 详见 `android/README.md`。
 
 ## 云端模式（lingshu cloud）
 
-> 计划在 v0.4.0 实现完整功能。当前版本提供命令占位。
+多用户 Web 服务，用户自配模型 Key，账号数据存 SQLite，工作目录按用户隔离。
 
-用户自配模型 Key，账号数据存服务器上的 SQLite，工作目录按用户隔离。
+### 安装与启动
 
 ```bash
 pip install -e ".[cloud]"
+
+# 生成 32+ 字节的密钥（必需）
 export LINGSHU_SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+
+# 启动服务
 lingshu cloud --host 127.0.0.1 --port 17800
+
+# 可选参数
+# --data-dir ~/.lingshu/cloud  # 数据库和工作目录位置
+# --mock                        # 使用脚本模型测试
+# --no-sandbox                  # 关闭 Docker 沙箱（仅本机调试）
 ```
 
-功能包括：
-- `POST /api/auth/register` / `POST /api/auth/login`：邮箱注册与登录，返回 JWT（7 天）
-- `GET /api/me`：当前用户
-- `GET` / `PUT /api/model-config`：配置自己的模型接口（Key 用 AES-GCM 加密落库，接口只返回掩码）
-- `POST /api/tasks`：提交任务，服务端用该用户的 Key 运行 Agent
-- GitHub OAuth 集成，支持自动克隆仓库、创建分支、开 PR
-- Docker 沙箱隔离（可选）
+### API 端点
 
-详见 `.env.example` 配置说明。
+**认证**：
+- `POST /api/auth/register`：邮箱 + 密码注册，返回 JWT（7 天有效期）
+- `POST /api/auth/login`：登录，返回 JWT
+- `GET /api/me`：获取当前用户信息
+
+**模型配置**（需认证）：
+- `GET /api/model-config`：查看配置（API Key 显示为掩码 `sk-ab…xy`）
+- `PUT /api/model-config`：设置模型接口（Key 用 AES-GCM 加密存储）
+
+**任务执行**（需认证）：
+- `POST /api/tasks`：提交任务，参数：`prompt`、`repo`（可选）、`base_branch`、`create_pr`
+- `GET /api/tasks`：列出自己的任务
+- `GET /api/tasks/{id}`：查看任务详情与事件流
+
+**GitHub 集成**（需认证，可选）：
+- `GET /api/github/status`：授权状态
+- `GET /api/github/login`：获取 OAuth 授权 URL
+- `GET /api/github/callback`：OAuth 回调（由 GitHub 重定向）
+- `POST /api/github/unlink`：解除授权
+- `GET /api/github/repos`：列出可访问的仓库
+
+### 功能特性
+
+- **安全隔离**：每个用户独立工作目录，模型 Key 加密存储，永不进入 Docker 容器
+- **GitHub 集成**：自动克隆仓库 → 创建 `lingshu/<task_id>` 分支 → 运行任务 → commit → push → 开 PR
+- **Docker 沙箱**：默认在容器中执行 `run_shell`（无网络、512MB 内存、1 CPU、128 进程上限）
+- **并发控制**：每用户最多 2 个并发任务
+
+### 环境变量（GitHub OAuth 可选）
+
+```bash
+export LINGSHU_GITHUB_CLIENT_ID="..."
+export LINGSHU_GITHUB_CLIENT_SECRET="..."
+export LINGSHU_GITHUB_REDIRECT_URI="http://your-domain/api/github/callback"
+
+# 本机调试允许 http:// 模型接口（生产环境必须 https://）
+export LINGSHU_ALLOW_INSECURE_MODEL_URL=1  # 仅调试
+```
 
 ## 开发与测试
 
