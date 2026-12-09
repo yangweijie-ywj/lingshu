@@ -257,7 +257,104 @@ def _strip_benign_redirects(text: str) -> str:
 
 
 def _split_shell_segments(text: str) -> list[str]:
-    return [seg.strip() for seg in re.split(r"(?:&&|\|\||\||;)", text) if seg.strip()]
+    """按 shell 命令分隔符拆段：&&、||、|、;、单个 &、换行（含 \\r\\n）。
+
+    尊重引号：引号内的换行与 & 是字面量。
+    不拆开重定向中的 &：2>&1、&>、>&。
+    未加引号的 # 注释吃到行尾，避免把下一行命令吞进注释。
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    quote: str | None = None
+
+    def flush() -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg:
+            segments.append(seg)
+
+    while i < n:
+        c = text[i]
+
+        if quote is not None:
+            buf.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+
+        if c in {'"', "'"}:
+            quote = c
+            buf.append(c)
+            i += 1
+            continue
+
+        if c == "#":
+            # 注释到行尾；换行本身仍作为命令分隔由后续迭代处理
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+
+        if c == "\r":
+            flush()
+            i += 2 if i + 1 < n and text[i + 1] == "\n" else 1
+            continue
+
+        if c == "\n":
+            flush()
+            i += 1
+            continue
+
+        if c == "&":
+            # &> 重定向：保留在当前段
+            if i + 1 < n and text[i + 1] == ">":
+                buf.append(c)
+                i += 1
+                continue
+            # &&
+            if i + 1 < n and text[i + 1] == "&":
+                flush()
+                i += 2
+                continue
+            # 单个 &（后台/命令分隔）
+            flush()
+            i += 1
+            continue
+
+        if c == "|":
+            if i + 1 < n and text[i + 1] == "|":
+                flush()
+                i += 2
+                continue
+            flush()
+            i += 1
+            continue
+
+        if c == ";":
+            flush()
+            i += 1
+            continue
+
+        # >& / 2>&1：'>' 后紧跟 '&' 时，把 & 留在段内，避免误拆
+        if c == ">":
+            buf.append(c)
+            i += 1
+            if i < n and text[i] == "&":
+                buf.append("&")
+                i += 1
+            continue
+
+        buf.append(c)
+        i += 1
+
+    flush()
+    return segments
 
 
 def _tokens(segment: str) -> list[str]:
@@ -329,27 +426,233 @@ def _unwrap_env(tokens: list[str]) -> list[str] | None:
     return []
 
 
-def _is_safe_awk(tokens: list[str]) -> bool:
-    """简单文本处理可放行；含 system()/管道/getline 的需确认。"""
-    joined = " ".join(tokens[1:])
-    if re.search(r"\bsystem\s*\(", joined, re.I):
-        return False
-    if re.search(r"\bgetline\b", joined, re.I):
-        return False
-    # awk 程序里的 | "cmd" 可执行外部命令
-    if "|" in joined:
-        return False
-    return True
-
-
 def _curl_wget_is_stdout_target(value: str) -> bool:
     return value == "-"
 
 
-def _is_safe_wget(tokens: list[str]) -> bool:
-    """wget 默认把内容写成当前目录文件，故默认需确认。
+# curl：只放行明确的只读选项；未知选项 / 写文件选项 → 需确认
+_CURL_SAFE_LONG_BARE = {
+    "--silent",
+    "--show-error",
+    "--fail",
+    "--fail-early",
+    "--fail-with-body",
+    "--head",
+    "--include",
+    "--verbose",
+    "--trace-time",
+    "--location",
+    "--location-trusted",
+    "--get",
+    "--compressed",
+    "--http1.0",
+    "--http1.1",
+    "--http2",
+    "--http2-prior-knowledge",
+    "--http3",
+    "--http3-only",
+    "--insecure",
+    "--ipv4",
+    "--ipv6",
+    "--raw",
+    "--remote-time",
+    "--show-headers",
+    "--no-progress-meter",
+    "--progress-bar",
+    "--no-keepalive",
+    "--path-as-is",
+    "--anyauth",
+    "--basic",
+    "--digest",
+    "--negotiate",
+    "--ntlm",
+    "--proxytunnel",
+    "--list-only",
+    "--ftp-pasv",
+    "--ssl",
+    "--ssl-reqd",
+    "--tlsv1",
+    "--tlsv1.0",
+    "--tlsv1.1",
+    "--tlsv1.2",
+    "--tlsv1.3",
+    "--version",
+    "--help",
+    "--manual",
+    "--next",
+}
+_CURL_SAFE_LONG_WITH_ARG = {
+    "--url",
+    "--request",
+    "--user-agent",
+    "--header",
+    "--referer",
+    "--max-time",
+    "--connect-timeout",
+    "--max-redirs",
+    "--max-filesize",
+    "--retry",
+    "--retry-delay",
+    "--retry-max-time",
+    "--user",
+    "--proxy",
+    "--proxy-user",
+    "--noproxy",
+    "--cacert",
+    "--capath",
+    "--cert",
+    "--key",
+    "--pass",
+    "--pinnedpubkey",
+    "--resolve",
+    "--connect-to",
+    "--interface",
+    "--dns-servers",
+    "--dns-interface",
+    "--proto",
+    "--proto-redir",
+    "--proto-default",
+    "--oauth2-bearer",
+    "--unix-socket",
+    "--abstract-unix-socket",
+    "--range",
+    "--time-cond",
+    "--write-out",
+    "--tls-max",
+    "--stderr",  # 仅允许 -（见下方检查）
+    "--output",  # 仅允许 -
+}
+# 短选项：无参
+_CURL_SAFE_SHORT_BARE = set("sSfivLkIg46Vn#")
+# 短选项：带参（下一 token 或粘连）
+_CURL_SAFE_SHORT_WITH_ARG = {
+    "X": None,  # 任意
+    "H": None,
+    "A": None,
+    "e": None,
+    "m": None,
+    "u": None,
+    "x": None,
+    "w": None,
+    "r": None,
+    "Y": None,
+    "y": None,
+    "z": None,
+    "o": "-",  # 仅 stdout
+}
 
-    仅当明确输出到标准输出（-O- / -O - / --output-document=-）且无其它写文件选项时放行。
+
+def _is_safe_curl(tokens: list[str]) -> bool:
+    """curl 默认打到 stdout；仅允许明确的只读选项，未知选项需确认。"""
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            if name == "--output" or name == "--stderr":
+                target = val if eq else (tokens[i + 1] if i + 1 < len(tokens) else None)
+                if target is None or not _curl_wget_is_stdout_target(target):
+                    return False
+                i += 1 if eq else 2
+                continue
+            if name in _CURL_SAFE_LONG_BARE:
+                i += 1
+                continue
+            if name in _CURL_SAFE_LONG_WITH_ARG:
+                if eq:
+                    i += 1
+                elif i + 1 < len(tokens):
+                    i += 2
+                else:
+                    return False
+                continue
+            # 未知长选项（含写文件 / 外置配置 / libcurl 等）→ 需确认
+            return False
+        if t == "-" or not t.startswith("-"):
+            i += 1
+            continue
+        # 短选项簇
+        opts = t[1:]
+        j = 0
+        while j < len(opts):
+            c = opts[j]
+            if c in _CURL_SAFE_SHORT_WITH_ARG:
+                allowed_val = _CURL_SAFE_SHORT_WITH_ARG[c]
+                rest = opts[j + 1 :]
+                if rest:
+                    if allowed_val is not None and rest != allowed_val:
+                        return False
+                    j = len(opts)
+                    break
+                if i + 1 >= len(tokens):
+                    return False
+                if allowed_val is not None and tokens[i + 1] != allowed_val:
+                    return False
+                i += 1
+                j = len(opts)
+                break
+            if c in _CURL_SAFE_SHORT_BARE:
+                j += 1
+                continue
+            return False
+        i += 1
+    return True
+
+
+# wget：必须明确 stdout，且选项限于只读白名单
+_WGET_SAFE_LONG_BARE = {
+    "--quiet",
+    "--no-verbose",
+    "--verbose",
+    "--no-check-certificate",
+    "--https-only",
+    "--spider",
+    "--server-response",
+    "--debug",
+    "--version",
+    "--help",
+    "--no-hsts",
+}
+_WGET_SAFE_LONG_WITH_ARG = {
+    "--output-document",  # 仅 -
+    "--user-agent",
+    "--header",
+    "--referer",
+    "--timeout",
+    "--connect-timeout",
+    "--dns-timeout",
+    "--read-timeout",
+    "--tries",
+    "--wait",
+    "--waitretry",
+    "--limit-rate",
+    "--bind-address",
+    "--proxy-user",
+    "--proxy-password",
+    "--user",
+    "--password",
+    "--certificate",
+    "--private-key",
+    "--ca-certificate",
+    "--ca-directory",
+    "--method",
+    "--body-data",
+    "--post-data",
+}
+_WGET_SAFE_SHORT_BARE = set("qnvStd")
+_WGET_SAFE_SHORT_WITH_ARG = {
+    "O": "-",
+    "U": None,
+    "t": None,
+    "T": None,
+    "w": None,
+}
+
+
+def _is_safe_wget(tokens: list[str]) -> bool:
+    """wget 默认写当前目录文件，故默认需确认。
+
+    仅当明确输出到标准输出（-O- / -O - / --output-document=-）且选项均在只读白名单时放行。
     """
     has_stdout = False
     i = 1
@@ -358,23 +661,24 @@ def _is_safe_wget(tokens: list[str]) -> bool:
         if t.startswith("--"):
             name, eq, val = t.partition("=")
             if name == "--output-document":
-                if eq and _curl_wget_is_stdout_target(val):
-                    has_stdout = True
+                target = val if eq else (tokens[i + 1] if i + 1 < len(tokens) else None)
+                if target is None or not _curl_wget_is_stdout_target(target):
+                    return False
+                has_stdout = True
+                i += 1 if eq else 2
+                continue
+            if name in _WGET_SAFE_LONG_BARE:
+                i += 1
+                continue
+            if name in _WGET_SAFE_LONG_WITH_ARG:
+                if eq:
                     i += 1
-                    continue
-                if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
-                    has_stdout = True
+                elif i + 1 < len(tokens):
                     i += 2
-                    continue
-                return False
-            if name in {
-                "--output-file",
-                "--append-output",
-                "--directory-prefix",
-            }:
-                return False
-            i += 1
-            continue
+                else:
+                    return False
+                continue
+            return False
         if t == "-" or not t.startswith("-"):
             i += 1
             continue
@@ -382,86 +686,31 @@ def _is_safe_wget(tokens: list[str]) -> bool:
         j = 0
         while j < len(opts):
             c = opts[j]
-            if c == "O":
+            if c in _WGET_SAFE_SHORT_WITH_ARG:
+                allowed_val = _WGET_SAFE_SHORT_WITH_ARG[c]
                 rest = opts[j + 1 :]
                 if rest:
-                    if _curl_wget_is_stdout_target(rest):
+                    if allowed_val is not None and not _curl_wget_is_stdout_target(rest):
+                        return False
+                    if c == "O":
                         has_stdout = True
-                        j = len(opts)
-                        break
-                    return False
-                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
-                    has_stdout = True
-                    i += 1
                     j = len(opts)
                     break
-                return False
-            # -o 日志、-a 追加日志、-P 目录前缀：都会写本地
-            if c in {"o", "a", "P"}:
-                return False
-            j += 1
+                if i + 1 >= len(tokens):
+                    return False
+                if allowed_val is not None and not _curl_wget_is_stdout_target(tokens[i + 1]):
+                    return False
+                if c == "O":
+                    has_stdout = True
+                i += 1
+                j = len(opts)
+                break
+            if c in _WGET_SAFE_SHORT_BARE:
+                j += 1
+                continue
+            return False
         i += 1
     return has_stdout
-
-
-def _is_safe_curl(tokens: list[str]) -> bool:
-    """curl 默认打到 stdout，可放行；写本地文件或 -K/--config 外置配置需确认。"""
-    write_long = {
-        "--output",
-        "--remote-name",
-        "--remote-name-all",
-        "--output-dir",
-        "--cookie-jar",
-        "--dump-header",
-        "--trace",
-        "--trace-ascii",
-        "--stderr",
-        "--config",  # 配置文件可含 output，内容不可见
-    }
-    i = 1
-    while i < len(tokens):
-        t = tokens[i]
-        if t.startswith("--"):
-            name, eq, val = t.partition("=")
-            if name in write_long:
-                if name == "--output":
-                    if eq and _curl_wget_is_stdout_target(val):
-                        i += 1
-                        continue
-                    if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
-                        i += 2
-                        continue
-                return False
-            i += 1
-            continue
-        if t == "-" or not t.startswith("-"):
-            i += 1
-            continue
-        # 短选项簇：-sLo / -of / -OJ / -c / -D / -K
-        opts = t[1:]
-        j = 0
-        while j < len(opts):
-            c = opts[j]
-            if c == "O":
-                return False
-            # -c cookie-jar、-D dump-header、-K/--config：写文件或外置配置
-            if c in {"c", "D", "K"}:
-                return False
-            if c == "o":
-                rest = opts[j + 1 :]
-                if rest:
-                    if _curl_wget_is_stdout_target(rest):
-                        j = len(opts)
-                        break
-                    return False
-                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
-                    i += 1
-                    j = len(opts)
-                    break
-                return False
-            j += 1
-        i += 1
-    return True
 
 
 def _is_safe_curl_wget(tokens: list[str]) -> bool:
@@ -469,6 +718,217 @@ def _is_safe_curl_wget(tokens: list[str]) -> bool:
     if base == "wget":
         return _is_safe_wget(tokens)
     return _is_safe_curl(tokens)
+
+
+def _is_safe_httpie(tokens: list[str]) -> bool:
+    """HTTPie：只放行常见只读选项；下载/写文件/session 与未知选项需确认。"""
+    safe_long_bare = {
+        "--verbose",
+        "--headers",
+        "--body",
+        "--json",
+        "--form",
+        "--follow",
+        "--all",
+        "--stream",
+        "--check-status",
+        "--ignore-stdin",
+        "--offline",
+        "--version",
+        "--help",
+        "--debug",
+        "--traceback",
+    }
+    safe_long_with_arg = {
+        "--auth",
+        "--auth-type",
+        "--print",
+        "--pretty",
+        "--style",
+        "--timeout",
+        "--verify",
+        "--cert",
+        "--ssl",
+        "--proxy",
+        "--default-scheme",
+    }
+    safe_short_bare = set("vhbjfAS")
+    safe_short_with_arg = {"a", "p"}
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, _val = t.partition("=")
+            if name in safe_long_bare:
+                i += 1
+                continue
+            if name in safe_long_with_arg:
+                if eq:
+                    i += 1
+                elif i + 1 < len(tokens):
+                    i += 2
+                else:
+                    return False
+                continue
+            return False
+        if t.startswith("-") and t != "-":
+            opts = t[1:]
+            j = 0
+            while j < len(opts):
+                c = opts[j]
+                if c in {"d", "o"}:  # --download / --output
+                    return False
+                if c in safe_short_with_arg:
+                    rest = opts[j + 1 :]
+                    if rest:
+                        j = len(opts)
+                        break
+                    if i + 1 >= len(tokens):
+                        return False
+                    i += 1
+                    j = len(opts)
+                    break
+                if c in safe_short_bare:
+                    j += 1
+                    continue
+                return False
+            i += 1
+            continue
+        i += 1
+    return True
+
+
+def _is_safe_httpx_cli(tokens: list[str]) -> bool:
+    """httpx CLI：只放行常见只读选项；写文件与未知选项需确认。"""
+    safe_long_bare = {
+        "--verbose",
+        "--quiet",
+        "--headers",
+        "--follow-redirects",
+        "--http2",
+        "--help",
+        "--version",
+    }
+    safe_long_with_arg = {
+        "--timeout",
+        "--method",
+        "--json",
+        "--data",
+        "--auth",
+        "--header",
+    }
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in {"-o", "--output", "--save-as"} or t.startswith("--output=") or t.startswith("--save-as="):
+            return False
+        if t.startswith("--"):
+            name, eq, _val = t.partition("=")
+            if name in safe_long_bare:
+                i += 1
+                continue
+            if name in safe_long_with_arg:
+                if eq:
+                    i += 1
+                elif i + 1 < len(tokens):
+                    i += 2
+                else:
+                    return False
+                continue
+            return False
+        if t.startswith("-") and t != "-":
+            # 未知短选项保守需确认（除已单独拦截的 -o）
+            return False
+        i += 1
+    return True
+
+
+def _is_safe_sort(tokens: list[str]) -> bool:
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in {"-o", "--output", "--compress-program"}:
+            return False
+        if t.startswith("--output=") or t.startswith("--compress-program="):
+            return False
+        if t.startswith("-") and not t.startswith("--"):
+            # 短选项中的 -o（可粘连 -oFILE）
+            opts = t[1:]
+            j = 0
+            while j < len(opts):
+                if opts[j] == "o":
+                    return False
+                j += 1
+        i += 1
+    return True
+
+
+def _is_safe_uniq(tokens: list[str]) -> bool:
+    """uniq [OPTION]... [INPUT [OUTPUT]]：第二个位置参数是输出文件。"""
+    positional = 0
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("-") and t != "-":
+            # 常见带参短选项：-f/-s/-w
+            if t in {"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"} or t.startswith(
+                "--skip-fields="
+            ) or t.startswith("--skip-chars=") or t.startswith("--check-chars="):
+                name, eq, _ = t.partition("=")
+                if not eq and t in {"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"}:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if len(t) > 2 and t[1] in "fsw" and not t.startswith("--"):
+                # -f1 粘连
+                i += 1
+                continue
+            i += 1
+            continue
+        positional += 1
+        if positional >= 2:
+            return False
+        i += 1
+    return True
+
+
+def _is_safe_git_config(tokens: list[str]) -> bool:
+    """只放行读取形态；写入（含 alias/pager/fsmonitor/sshCommand/--unset）需确认。"""
+    args = tokens[2:]
+    write_flags = {
+        "--unset",
+        "--unset-all",
+        "--add",
+        "--replace-all",
+        "--rename-section",
+        "--remove-section",
+        "--edit",
+        "-e",
+    }
+    read_flags = {
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--list",
+        "-l",
+        "--name-only",
+        "--show-origin",
+        "--show-scope",
+        "--help",
+        "-h",
+    }
+    for a in args:
+        name = a.split("=", 1)[0]
+        if a in write_flags or name in write_flags:
+            return False
+    if any(a in read_flags or a.split("=", 1)[0] in read_flags for a in args):
+        return True
+    non_opts = [a for a in args if not a.startswith("-")]
+    # git config key        → 读取
+    # git config key value  → 写入
+    return len(non_opts) <= 1
 
 
 def _is_safe_git(tokens: list[str]) -> bool:
@@ -484,11 +944,27 @@ def _is_safe_git(tokens: list[str]) -> bool:
         return False
     if sub == "stash" and re.search(r"(^|\s)(drop|clear)(\s|$)", joined):
         return False
+    if sub == "config":
+        return _is_safe_git_config(tokens)
+    if sub in {"diff", "log", "show"}:
+        for t in tokens[2:]:
+            if t == "--output" or t.startswith("--output="):
+                return False
+    if sub == "grep":
+        for t in tokens[2:]:
+            if t in {"-O", "--open-files-in-pager"} or t.startswith("--open-files-in-pager="):
+                return False
+            # -O<pager> 粘连
+            if t.startswith("-O") and t != "-O":
+                return False
     return True
 
 
 def _is_safe_python(tokens: list[str]) -> bool:
-    """允许 python script.py / python -m pytest；不允许 python -c。"""
+    """允许 python script.py / python -m pytest；不允许 python -c。
+
+    `-m` 模块名必须精确匹配白名单（不再按根模块前缀放行）。
+    """
     if not tokens:
         return False
     i = 1
@@ -499,11 +975,7 @@ def _is_safe_python(tokens: list[str]) -> bool:
         if t == "-m":
             if i + 1 >= len(tokens):
                 return False
-            mod = tokens[i + 1]
-            if mod in _PYTHON_SAFE_MODULES:
-                return True
-            root = mod.split(".", 1)[0]
-            return root in {m.split(".", 1)[0] for m in _PYTHON_SAFE_MODULES}
+            return tokens[i + 1] in _PYTHON_SAFE_MODULES
         if t == "-":
             return False
         if t.startswith("-"):
@@ -511,6 +983,31 @@ def _is_safe_python(tokens: list[str]) -> bool:
             continue
         return True
     return False
+
+
+def _is_safe_awk(tokens: list[str]) -> bool:
+    """简单文本处理可放行；含 system()/管道/getline/-i inplace 的需确认。"""
+    joined = " ".join(tokens[1:])
+    if re.search(r"\bsystem\s*\(", joined, re.I):
+        return False
+    if re.search(r"\bgetline\b", joined, re.I):
+        return False
+    if "|" in joined:
+        return False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in {"-i", "--include"}:
+            if i + 1 < len(tokens) and tokens[i + 1].lower() == "inplace":
+                return False
+            i += 2
+            continue
+        if t.startswith("-i") and len(t) > 2 and t[2:].lower() == "inplace":
+            return False
+        if t.lower() in {"-iinplace", "--include=inplace"}:
+            return False
+        i += 1
+    return True
 
 
 def _is_safe_segment(segment: str) -> bool:
@@ -638,9 +1135,20 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
         return False
     if base in {"curl", "wget"}:
         return _is_safe_curl_wget(tokens)
+    if base == "http":
+        return _is_safe_httpie(tokens)
+    if base == "httpx":
+        return _is_safe_httpx_cli(tokens)
+    if base == "sort":
+        return _is_safe_sort(tokens)
+    if base == "uniq":
+        return _is_safe_uniq(tokens)
     if base in {"find"}:
         joined = " ".join(tokens[1:]).lower()
-        if re.search(r"(^|\s)-(delete|exec|execdir)(\s|$)", joined):
+        if re.search(
+            r"(^|\s)-(delete|exec|execdir|fprint|fprintf|fls|fprint0|ok|okdir)(\s|$)",
+            joined,
+        ):
             return False
         return True
     if base in _SAFE_BINARIES:
@@ -681,8 +1189,9 @@ def inspect_shell(command: str) -> ShellDecision:
         for pat in _DENY:
             if pat.search(raw):
                 return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {raw}")
-    # 规范化会去掉引号再空格拼接，可能把带空格的脚本拆碎后误判为安全。
-    # 因此原文与规范化结果都必须可放行才直接放行（deny 仍两侧检查，保留 r\m 等规范化）。
-    if is_allowlisted_command(text) and is_allowlisted_command(raw):
+    # 白名单以原文为准（引号感知分段）。规范化会去掉引号并把换行收成空格，
+    # 若再用规范化结果做 AND，会把 echo "a\nb" / echo "a & b" 误判为需确认。
+    # deny 仍两侧检查，保留 r\m 等反斜杠规范化。
+    if is_allowlisted_command(raw):
         return ShellDecision(True, False, "")
     return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")
