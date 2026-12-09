@@ -113,16 +113,15 @@ fun LingshuApp(
                 onPairUriConsumed()
             },
             title = { Text("切换到新的电脑？") },
-            text = { Text("将清除当前配对并使用新的连接信息。") },
+            text = { Text("将用新的连接信息配对；成功前仍保留当前配对。") },
             confirmButton = {
                 Button(onClick = {
                     val uri = confirmSwitch
-                    prefsManager.clearPairing()
+                    // 新配对成功前不清空旧凭证，避免无效链接导致失联
                     confirmSwitch = null
                     activePairUri = uri
                     onPairUriConsumed()
                     navController.navigate("pairing") {
-                        popUpTo(0) { inclusive = true }
                         launchSingleTop = true
                     }
                 }) { Text("切换") }

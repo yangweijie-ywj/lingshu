@@ -29,7 +29,18 @@ object PairUri {
             val numbers = JSON_NUMBER.findAll(text).associate { it.groupValues[1] to it.groupValues[2].toInt() }
             val host = strings["host"]?.trim().orEmpty()
             val invite = (strings["invite"] ?: strings["code"]).orEmpty().trim().uppercase()
-            val port = numbers["port"] ?: 17820
+            // 与 Python 对齐：缺省/空 → 17820；非数字字符串 → 端口无效
+            val port = when {
+                numbers.containsKey("port") -> numbers.getValue("port")
+                else -> {
+                    val raw = strings["port"]
+                    when {
+                        raw == null || raw.isBlank() -> 17820
+                        else -> raw.toIntOrNull()
+                            ?: throw IllegalArgumentException("端口无效")
+                    }
+                }
+            }
             return validate(host, port, invite)
         }
 

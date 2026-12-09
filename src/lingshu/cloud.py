@@ -221,15 +221,13 @@ class TaskRunner:
         serializable = []
         for task in items:
             with task.lock:
-                status = task.status
-                if status in {"running", "queued"}:
-                    status = "error"
+                # 文件保存真实状态；加载时再把未完成的 running/queued 转成 error
                 serializable.append(
                     {
                         "id": task.id,
                         "user_id": task.user_id,
                         "prompt": task.prompt,
-                        "status": status,
+                        "status": task.status,
                         "repo": task.repo,
                         "branch": task.branch,
                         "pr_url": task.pr_url,

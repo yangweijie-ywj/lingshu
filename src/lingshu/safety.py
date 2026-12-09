@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass
 
-# 去掉引号后的路径，便于识别 rm '/'、rm "/"
-_STRIP_QUOTES = re.compile(r"""['"]""")
 
 _DENY = [
     # rm -rf / 及短选项组合（含引号包裹的 /、~、$HOME）
@@ -55,11 +54,18 @@ _CONFIRM = [
     re.compile(r"\bdel\b", re.I),
     re.compile(r"\berase\b", re.I),
     re.compile(r"remove-item\b", re.I),
-    # find -delete
+    # find -delete / -exec 危险命令
     re.compile(r"\bfind\b.+\s-delete\b", re.I),
-    # python shutil.rmtree（含 -c 一行脚本）
+    re.compile(r"\bfind\b.+\s-exec\b.+\b(rm|shred|unlink)\b", re.I),
+    # python / ruby 删除文件
     re.compile(r"\b(python3?|py)\b.*\bshutil\.rmtree\b", re.I),
     re.compile(r"\brmtree\s*\(", re.I),
+    re.compile(r"\b(python3?|py)\b.*\bos\.(remove|unlink)\s*\(", re.I),
+    re.compile(r"\bos\.(remove|unlink)\s*\(", re.I),
+    re.compile(r"\bruby\b.*\bFile\.(delete|unlink)\b", re.I),
+    re.compile(r"\bFile\.(delete|unlink)\s*\(", re.I),
+    # shred 安全擦除
+    re.compile(r"\bshred\b", re.I),
     # node 删除：fs.rmSync / require('fs').rmSync / unlinkSync
     re.compile(r"\bnode\b.+\b(rmSync|unlinkSync)\b", re.I),
     re.compile(r"\bfs\.(rmSync|rm|unlinkSync|unlink)\s*\(", re.I),
@@ -71,19 +77,28 @@ _CONFIRM = [
     re.compile(r"\btee\b", re.I),
     # 移动/覆盖可能离开工作区
     re.compile(r"\bmv\b", re.I),
-    # shell 重定向写/清空文件：cmd > file（排除 >> 追加、2>&1、>/dev/null）
+    # 管道到 shell（含 base64|sh 等）
+    re.compile(r"\|\s*(ba)?sh\b", re.I),
+    re.compile(r"\|\s*zsh\b", re.I),
+    # shell 重定向写/清空文件：cmd > file、1> file、>| file
     re.compile(r"(^|[\s;|&])>\s*(?!>|/dev/null\b|&)[^\s|&;]+", re.I),
+    re.compile(r"(^|[\s;|&])\d>\s*(?!&|/dev/null\b)[^\s|&;]+", re.I),
+    re.compile(r">\|", re.I),
     re.compile(r"\btruncate\s+(-s|--size)\s*0\b", re.I),
     re.compile(r"git\s+reset\s+--hard", re.I),
     re.compile(r"git\s+clean\b", re.I),
     re.compile(r"git\s+restore\b", re.I),
     re.compile(r"git\s+checkout\s+--\s", re.I),
+    re.compile(r"git\s+checkout\s+\.", re.I),
     re.compile(r"git\s+push\s+.*--force", re.I),
     re.compile(r"git\s+push\s+-f\b", re.I),
+    re.compile(r"\brsync\b.*--delete\b", re.I),
     re.compile(r"\bdrop\s+(table|database|schema)\b", re.I),
     re.compile(r"\btruncate\s+table\b", re.I),
     re.compile(r"\bdelete\s+from\b", re.I),
     re.compile(r"chmod\s+-R\s+777", re.I),
+    # 去掉全部权限
+    re.compile(r"chmod\s+(-R\s+)?0+\b", re.I),
     re.compile(r"\bmkfs\b", re.I),
     re.compile(r"pip\s+uninstall", re.I),
     re.compile(r"npm\s+uninstall\s+-g", re.I),
@@ -101,9 +116,17 @@ class ShellDecision:
 
 
 def normalize_command(command: str) -> str:
-    # 折叠空白，并去掉路径两侧的引号，使 rm '/' 与 rm / 同等识别
-    collapsed = " ".join(command.strip().split())
-    return _STRIP_QUOTES.sub("", collapsed)
+    """用 shell 词法解析规范化：处理反斜杠转义、引号，保留 | > 等操作符。"""
+    text = (command or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = shlex.split(text, posix=True)
+    except ValueError:
+        parts = text.split()
+    if not parts:
+        return ""
+    return " ".join(parts)
 
 
 def inspect_shell(command: str) -> ShellDecision:
