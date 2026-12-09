@@ -346,36 +346,85 @@ def _curl_wget_is_stdout_target(value: str) -> bool:
     return value == "-"
 
 
-def _is_safe_curl_wget(tokens: list[str]) -> bool:
-    """允许只读拉取；写入本地文件的输出选项（含短选项粘连）需确认。
+def _is_safe_wget(tokens: list[str]) -> bool:
+    """wget 默认把内容写成当前目录文件，故默认需确认。
 
-    wget -O- / -O -（stdout）可放行；curl -O 会按远程名写文件，需确认。
+    仅当明确输出到标准输出（-O- / -O - / --output-document=-）且无其它写文件选项时放行。
     """
-    base = _command_base(tokens[0])
-    # 长选项：写本地文件（cookie jar / dump-header / trace 等）
+    has_stdout = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            if name == "--output-document":
+                if eq and _curl_wget_is_stdout_target(val):
+                    has_stdout = True
+                    i += 1
+                    continue
+                if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    has_stdout = True
+                    i += 2
+                    continue
+                return False
+            if name in {
+                "--output-file",
+                "--append-output",
+                "--directory-prefix",
+            }:
+                return False
+            i += 1
+            continue
+        if t == "-" or not t.startswith("-"):
+            i += 1
+            continue
+        opts = t[1:]
+        j = 0
+        while j < len(opts):
+            c = opts[j]
+            if c == "O":
+                rest = opts[j + 1 :]
+                if rest:
+                    if _curl_wget_is_stdout_target(rest):
+                        has_stdout = True
+                        j = len(opts)
+                        break
+                    return False
+                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    has_stdout = True
+                    i += 1
+                    j = len(opts)
+                    break
+                return False
+            # -o 日志、-a 追加日志、-P 目录前缀：都会写本地
+            if c in {"o", "a", "P"}:
+                return False
+            j += 1
+        i += 1
+    return has_stdout
+
+
+def _is_safe_curl(tokens: list[str]) -> bool:
+    """curl 默认打到 stdout，可放行；写本地文件或 -K/--config 外置配置需确认。"""
     write_long = {
         "--output",
         "--remote-name",
         "--remote-name-all",
-        "--output-document",
-        "--output-file",
         "--output-dir",
         "--cookie-jar",
         "--dump-header",
         "--trace",
         "--trace-ascii",
         "--stderr",
-        "--append-output",
+        "--config",  # 配置文件可含 output，内容不可见
     }
-    # 仅这些允许显式写到 stdout（-）
-    stdout_ok_long = {"--output", "--output-document"}
     i = 1
     while i < len(tokens):
         t = tokens[i]
         if t.startswith("--"):
             name, eq, val = t.partition("=")
             if name in write_long:
-                if name in stdout_ok_long:
+                if name == "--output":
                     if eq and _curl_wget_is_stdout_target(val):
                         i += 1
                         continue
@@ -388,29 +437,23 @@ def _is_safe_curl_wget(tokens: list[str]) -> bool:
         if t == "-" or not t.startswith("-"):
             i += 1
             continue
-        # 短选项簇：-sLo / -of / -OJ / -Of / -O- / -c / -D / wget -a
+        # 短选项簇：-sLo / -of / -OJ / -c / -D / -K
         opts = t[1:]
         j = 0
         while j < len(opts):
             c = opts[j]
-            if base == "curl" and c == "O":
-                # -O / -OJ：按远程文件名写入本地
+            if c == "O":
                 return False
-            # curl -c/--cookie-jar、-D/--dump-header：写本地文件（可粘连文件名）
-            if base == "curl" and c in {"c", "D"}:
+            # -c cookie-jar、-D dump-header、-K/--config：写文件或外置配置
+            if c in {"c", "D", "K"}:
                 return False
-            # wget -a/--append-output：追加写日志文件
-            if base == "wget" and c == "a":
-                return False
-            if (base == "curl" and c == "o") or (base == "wget" and c in {"o", "O"}):
+            if c == "o":
                 rest = opts[j + 1 :]
                 if rest:
-                    # 粘连：-of / -Of / -O-；仅 -O- / -o- 为 stdout
                     if _curl_wget_is_stdout_target(rest):
                         j = len(opts)
                         break
                     return False
-                # 参数在下一 token：-o f / -O f / -O -
                 if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
                     i += 1
                     j = len(opts)
@@ -419,6 +462,13 @@ def _is_safe_curl_wget(tokens: list[str]) -> bool:
             j += 1
         i += 1
     return True
+
+
+def _is_safe_curl_wget(tokens: list[str]) -> bool:
+    base = _command_base(tokens[0])
+    if base == "wget":
+        return _is_safe_wget(tokens)
+    return _is_safe_curl(tokens)
 
 
 def _is_safe_git(tokens: list[str]) -> bool:

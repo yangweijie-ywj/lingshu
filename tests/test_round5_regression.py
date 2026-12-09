@@ -82,12 +82,20 @@ def test_bug48_curl_wget_write_need_confirm() -> None:
         "curl --trace trace.txt http://example.com/",
         "curl --trace-ascii trace.txt http://example.com/",
         "curl --stderr err.txt http://example.com/",
+        "curl -K cfg http://example.com/",
+        "curl --config cfg http://example.com/",
+        # wget 默认写当前目录文件
+        "wget https://example.com",
+        "wget -q https://example.com/a.zip",
+        "wget -P downloads https://example.com/",
+        "wget --directory-prefix=downloads https://example.com/",
         "wget -O f http://example.com/",
         "wget -Of http://example.com",
         "wget --output-document f http://example.com/",
         "wget --output-document=f http://example.com/",
         "wget --append-output log.txt http://example.com/",
         "wget -a log.txt http://example.com/",
+        "wget --spider https://example.com",
     ]:
         result = inspect_shell(cmd)
         assert result.allowed, cmd
@@ -98,9 +106,9 @@ def test_bug48_curl_wget_readonly_still_pass() -> None:
     for cmd in [
         "curl https://example.com",
         "curl -sI https://example.com",
-        "wget --spider https://example.com",
-        "wget -O- http://example.com",  # stdout，可放行
+        "wget -O- http://example.com",  # 明确 stdout 才放行
         "wget -q -O - https://example.com",
+        "wget --output-document=- https://example.com",
     ]:
         result = inspect_shell(cmd)
         assert result.allowed and not result.needs_confirm, cmd
