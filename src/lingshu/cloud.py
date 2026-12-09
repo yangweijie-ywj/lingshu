@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import html
+import json
 import os
 import re
 import subprocess
@@ -136,6 +138,7 @@ class TaskRunner:
         root: Path,
         mock: bool = False,
         sandbox: bool = True,
+        persist_path: Path | None = None,
     ) -> None:
         self.accounts = accounts
         self.root = root
@@ -144,6 +147,8 @@ class TaskRunner:
         self._lock = threading.Lock()
         self._tasks: dict[str, TaskState] = {}
         self._active: dict[str, int] = {}
+        self.persist_path = persist_path or (root.parent / "tasks.json")
+        self._load_tasks()
 
     def _user_dir(self, user_id: str) -> Path:
         d = self.root / user_id
@@ -178,6 +183,7 @@ class TaskRunner:
         )
         with self._lock:
             self._tasks[task.id] = task
+        self._persist_tasks()
         threading.Thread(target=self._run, args=(task,), daemon=True).start()
         return task
 
@@ -207,6 +213,87 @@ class TaskRunner:
     def _push(self, task: TaskState, kind: str, payload: dict[str, Any]) -> None:
         with task.lock:
             task.events.append({"id": len(task.events) + 1, "kind": kind, "payload": payload, "ts": time.time()})
+        self._persist_tasks()
+
+    def _persist_tasks(self) -> None:
+        with self._lock:
+            items = list(self._tasks.values())
+        serializable = []
+        for task in items:
+            with task.lock:
+                status = task.status
+                if status in {"running", "queued"}:
+                    status = "error"
+                serializable.append(
+                    {
+                        "id": task.id,
+                        "user_id": task.user_id,
+                        "prompt": task.prompt,
+                        "status": status,
+                        "repo": task.repo,
+                        "branch": task.branch,
+                        "pr_url": task.pr_url,
+                        "base_branch": task.base_branch,
+                        "create_pr": task.create_pr,
+                        "created_at": task.created_at,
+                        "events": list(task.events),
+                    }
+                )
+        try:
+            path = self.persist_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps({"tasks": serializable}, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                tmp.chmod(0o600)
+            except OSError:
+                pass
+            tmp.replace(path)
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _load_tasks(self) -> None:
+        path = self.persist_path
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        raw = data.get("tasks") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return
+        loaded: dict[str, TaskState] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            uid = str(item.get("user_id") or "").strip()
+            if not tid or not uid:
+                continue
+            status = str(item.get("status") or "error")
+            if status in {"running", "queued"}:
+                status = "error"
+            events = item.get("events") if isinstance(item.get("events"), list) else []
+            loaded[tid] = TaskState(
+                id=tid,
+                user_id=uid,
+                prompt=str(item.get("prompt") or ""),
+                status=status,
+                repo=str(item.get("repo") or ""),
+                branch=str(item.get("branch") or ""),
+                pr_url=str(item.get("pr_url") or ""),
+                base_branch=str(item.get("base_branch") or ""),
+                create_pr=bool(item.get("create_pr", True)),
+                created_at=float(item.get("created_at") or time.time()),
+                events=list(events),
+            )
+        with self._lock:
+            self._tasks = loaded
 
     def _run(self, task: TaskState) -> None:
         try:
@@ -245,6 +332,7 @@ class TaskRunner:
         finally:
             with self._lock:
                 self._active[task.user_id] = max(0, self._active.get(task.user_id, 0) - 1)
+            self._persist_tasks()
 
     def _prepare_repo(self, task: TaskState) -> Path:
         """克隆到该任务的专属目录并切出任务分支。目录名只用服务端生成的 ID。"""
@@ -348,9 +436,12 @@ def create_app(
         return {"token": accounts.issue_token(user.id), "user": user.as_dict()}
 
     def _client_source(request: Request) -> str:
-        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
+        # 默认不信任 X-Forwarded-For（可被客户端伪造绕过登录锁定）。
+        # 仅当显式配置 LINGSHU_TRUST_PROXY=1 时才采用该头。
+        if os.environ.get("LINGSHU_TRUST_PROXY", "").strip() == "1":
+            forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            if forwarded:
+                return forwarded
         if request.client and request.client.host:
             return request.client.host
         return "unknown"
@@ -444,15 +535,17 @@ def create_app(
         try:
             token, login_name = exchange_code(github_app, code)
         except GitHubError as exc:
+            safe = html.escape(str(exc), quote=True)
             return HTMLResponse(
                 "<!doctype html><meta charset=utf-8><title>GitHub 授权失败</title>"
-                f"<h1>GitHub 授权失败</h1><p>{exc}</p><p>请关闭本页重试。</p>",
+                f"<h1>GitHub 授权失败</h1><p>{safe}</p><p>请关闭本页重试。</p>",
                 status_code=400,
             )
         accounts.link_github(user_id, token=token, login=login_name)
+        safe_login = html.escape(str(login_name), quote=True)
         return HTMLResponse(
             "<!doctype html><meta charset=utf-8><title>GitHub 授权成功</title>"
-            f"<h1>GitHub 授权成功</h1><p>已关联账号 {login_name}。可以关闭本页。</p>"
+            f"<h1>GitHub 授权成功</h1><p>已关联账号 {safe_login}。可以关闭本页。</p>"
         )
 
     @app.get("/api/github/repos")

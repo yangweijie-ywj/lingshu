@@ -228,6 +228,30 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
   padding: 12px;
 }
 
+.approval-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: color-mix(in srgb, var(--warn) 22%, var(--bg1));
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font-size: 14px;
+}
+.approval-banner[hidden] { display: none !important; }
+
+.truncate-banner {
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 18%, var(--bg2));
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.truncate-banner[hidden] { display: none !important; }
+
 @media (max-width: 960px) {
   .layout { grid-template-columns: 1fr; }
   .col { border: none; border-bottom: 1px solid var(--line); min-height: 280px; }

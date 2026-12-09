@@ -5,22 +5,27 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-_URL_PASSWORD = re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@/\s]+)(@)", re.I)
+# 含用户名:密码 与 空用户名 :密码（如 redis://:pass@host）
+_URL_PASSWORD = re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^@/\s]+)(@)", re.I)
 
 _SECRET_PATTERNS = [
     re.compile(r"sk-[a-zA-Z0-9_\-]{20,}", re.I),
-    # GitHub PAT
+    # GitHub PAT（含 fine-grained github_pat_）
     re.compile(r"\bghp_[a-zA-Z0-9]{20,}\b"),
     re.compile(r"\bgho_[a-zA-Z0-9]{20,}\b"),
     re.compile(r"\bghu_[a-zA-Z0-9]{20,}\b"),
     re.compile(r"\bghs_[a-zA-Z0-9]{20,}\b"),
     re.compile(r"\bghr_[a-zA-Z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[a-zA-Z0-9_]{20,}\b"),
     re.compile(r"Bearer\s+[a-zA-Z0-9_\-\.]{20,}", re.I),
+    # AWS 密钥
+    re.compile(r"(AWS_SECRET_ACCESS_KEY|aws_secret_access_key)\s*[=:]\s*\S+", re.I),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"(api[_\-]?key|password|token|secret)[\"'\s:=]+([a-zA-Z0-9_\-\.]{8,})", re.I),
     re.compile(r"-----BEGIN (RSA|OPENSSH|PRIVATE) KEY-----[\s\S]+?-----END", re.I),
 ]
 
-# 仅对明确的密钥文件名整体脱敏，避免「monkey.py」「keyboard.txt」误伤
+# 仅对明确的密钥文件名整体脱敏；.env.example 等示例文件不做整体脱敏
 _SENSITIVE_BASENAMES = {
     ".env",
     ".env.local",
@@ -47,6 +52,8 @@ _SENSITIVE_NAME_RE = re.compile(
     r"(^|\.)(env|secret|secrets|credential|credentials|password|passwd|token)(\.|$)",
     re.I,
 )
+# 示例/模板文件：只做文本模式脱敏，不整体打码
+_EXAMPLE_NAME_RE = re.compile(r"\.(example|sample|template|dist)$", re.I)
 
 
 def redact_text(text: str) -> str:
@@ -60,6 +67,8 @@ def redact_text(text: str) -> str:
 def _is_sensitive_path(path: str) -> bool:
     name = Path(path).name.lower()
     if not name:
+        return False
+    if _EXAMPLE_NAME_RE.search(name):
         return False
     if name in _SENSITIVE_BASENAMES:
         return True

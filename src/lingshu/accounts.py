@@ -26,6 +26,9 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 JWT_TTL = 7 * 24 * 3600
 LOGIN_FREE_ATTEMPTS = 5
 LOGIN_BACKOFF = 60.0
+# 按邮箱的宽松上限：防伪造来源绕过暴力破解，又远高于单来源阈值以免锁死正常用户
+LOGIN_EMAIL_FREE_ATTEMPTS = 30
+LOGIN_EMAIL_BACKOFF = 120.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -133,9 +136,12 @@ class AccountStore:
         self._hasher = PasswordHasher()
         self._aes = AESGCM(hashlib.sha256(secret).digest())
         self._jwt_key = hashlib.sha256(b"jwt:" + secret).hexdigest()
-        # 登录锁定按「来源 + 邮箱」，避免仅按邮箱被用来锁死正常用户
+        # 登录锁定：主锁按「来源 + 邮箱」（避免单邮箱锁死正常用户）；
+        # 另加按邮箱的宽松上限，防止伪造/轮换来源绕过暴力破解限制。
         self._failures: dict[str, int] = {}
         self._locked_until: dict[str, float] = {}
+        self._email_failures: dict[str, int] = {}
+        self._email_locked_until: dict[str, float] = {}
 
     def close(self) -> None:
         with self._lock:
@@ -164,9 +170,13 @@ class AccountStore:
         src = (source or "unknown").strip() or "unknown"
         lock_key = f"{src}|{email}"
         with self._lock:
+            now = time.time()
             until = self._locked_until.get(lock_key, 0.0)
-            if time.time() < until:
-                raise LoginLockedError(f"登录失败次数过多，请 {int(until - time.time()) + 1} 秒后再试")
+            if now < until:
+                raise LoginLockedError(f"登录失败次数过多，请 {int(until - now) + 1} 秒后再试")
+            email_until = self._email_locked_until.get(email, 0.0)
+            if now < email_until:
+                raise LoginLockedError(f"登录失败次数过多，请 {int(email_until - now) + 1} 秒后再试")
             row = self._db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if row is not None:
             try:
@@ -177,13 +187,21 @@ class AccountStore:
                 with self._lock:
                     self._failures.pop(lock_key, None)
                     self._locked_until.pop(lock_key, None)
+                    self._email_failures.pop(email, None)
+                    self._email_locked_until.pop(email, None)
                 return User(id=row["id"], email=row["email"])
         with self._lock:
             count = self._failures.get(lock_key, 0) + 1
             self._failures[lock_key] = count
+            email_count = self._email_failures.get(email, 0) + 1
+            self._email_failures[email] = email_count
             if count >= LOGIN_FREE_ATTEMPTS:
                 backoff = LOGIN_BACKOFF * min(2 ** (count - LOGIN_FREE_ATTEMPTS), 16)
                 self._locked_until[lock_key] = time.time() + backoff
+                raise LoginLockedError(f"登录失败次数过多，请 {int(backoff)} 秒后再试")
+            if email_count >= LOGIN_EMAIL_FREE_ATTEMPTS:
+                backoff = LOGIN_EMAIL_BACKOFF * min(2 ** (email_count - LOGIN_EMAIL_FREE_ATTEMPTS), 8)
+                self._email_locked_until[email] = time.time() + backoff
                 raise LoginLockedError(f"登录失败次数过多，请 {int(backoff)} 秒后再试")
         raise AccountError("邮箱或密码错误")
 

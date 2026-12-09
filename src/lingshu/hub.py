@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import socket
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from lingshu.agent import Agent
 from lingshu.config import Settings
 from lingshu.llm import LLMClient, LLMError, OpenAICompatClient, scripted_write_hello
 from lingshu.pairing import PairingStore
+from lingshu.prompts import SYSTEM_PROMPT
 from lingshu.redact import redact_text
 
 
 PAIR_FREE_ATTEMPTS = 5
 PAIR_MAX_BACKOFF = 300.0
+MAX_MODEL_LEN = 200
 
 
 class PairLockedError(ValueError):
@@ -34,6 +38,20 @@ def local_ipv4() -> str:
         return "127.0.0.1"
     finally:
         sock.close()
+
+
+def _is_loopback_bind(host: str) -> bool:
+    return (host or "").strip().lower() in {"127.0.0.1", "::1", "localhost"}
+
+
+def display_host_for_bind(bind_host: str) -> str:
+    """二维码/连接信息用的 host：回环绑定时用 127.0.0.1，全网卡绑定时用局域网 IP。"""
+    h = (bind_host or "").strip()
+    if not h or h in {"0.0.0.0", "::"}:
+        return local_ipv4()
+    if _is_loopback_bind(h):
+        return "127.0.0.1"
+    return h
 
 
 @dataclass
@@ -67,8 +85,24 @@ class ThreadState:
     seq: int = 0
     events_truncated: bool = False
     truncated_before_id: int = 0
+    saved_messages: list[dict[str, Any]] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     waiters: list[threading.Event] = field(default_factory=list)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 class LingshuHub:
@@ -79,6 +113,7 @@ class LingshuHub:
         mock: bool = False,
         token: str | None = None,
         pairing: PairingStore | None = None,
+        threads_path: Path | None = None,
     ) -> None:
         self.settings = settings
         self.mock = mock
@@ -87,9 +122,13 @@ class LingshuHub:
         self.threads: dict[str, ThreadState] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._lock = threading.Lock()
+        # 启动时的工作目录作为手机端可切换范围的根（桌面可放宽）
+        self.workdir_root = Path(settings.workdir).expanduser().resolve()
         # 配对失败锁定按来源（如客户端 IP），避免一人输错锁死所有人
         self._pair_failures: dict[str, int] = {}
         self._pair_locked_until: dict[str, float] = {}
+        self.threads_path = threads_path or (self.pairing.path.parent / "threads.json")
+        self._load_threads()
 
     @property
     def invite(self) -> str:
@@ -108,6 +147,11 @@ class LingshuHub:
             if token and len(token) == len(got) and secrets.compare_digest(token, got):
                 return True
         return False
+
+    def is_desktop_token(self, provided: str) -> bool:
+        got = (provided or "").strip()
+        desk = self.pairing.desktop_token
+        return bool(desk and got and len(desk) == len(got) and secrets.compare_digest(desk, got))
 
     def pair_device(self, invite: str, name: str = "", *, source: str = "unknown") -> dict[str, Any]:
         key = (source or "unknown").strip() or "unknown"
@@ -147,11 +191,11 @@ class LingshuHub:
             "phone_control_enabled": True,
         }
 
-    def connection_info(self, *, port: int) -> dict[str, Any]:
+    def connection_info(self, *, port: int, bind_host: str = "0.0.0.0") -> dict[str, Any]:
         from lingshu.connection import connection_payload
 
-        host = local_ipv4()
-        return connection_payload(
+        host = display_host_for_bind(bind_host)
+        payload = connection_payload(
             host=host,
             port=port,
             invite=self.invite,
@@ -160,19 +204,37 @@ class LingshuHub:
             device_count=len(self.pairing.devices),
             phone_enabled=True,
         )
+        if _is_loopback_bind(bind_host):
+            payload["hint"] = (
+                "当前仅监听本机（127.0.0.1）。手机需 USB + phone-link（adb reverse）后扫码；"
+                "局域网请用 --host 0.0.0.0 启动。"
+            )
+            payload["loopback_only"] = True
+        else:
+            payload["loopback_only"] = False
+        return payload
 
-    def set_workdir(self, workdir: str) -> dict[str, Any]:
-        from pathlib import Path
-
+    def set_workdir(self, workdir: str, *, from_desktop: bool = False) -> dict[str, Any]:
         path = Path(workdir).expanduser().resolve()
         if not path.is_dir():
             raise ValueError(f"工作目录不存在：{path}")
+        if not from_desktop:
+            # 手机端只能切到启动目录及其子目录，防止扩大到 / 或 /etc
+            try:
+                path.relative_to(self.workdir_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"手机端只能在启动工作目录内切换（根：{self.workdir_root}）"
+                ) from exc
         self.settings.workdir = path
-        # 已有会话里的 Agent 绑定旧目录；清空以便下次用新目录重建
+        # 保留历史消息，重建 Agent 时还原（避免切换目录后失忆）
         with self._lock:
             for state in self.threads.values():
                 with state.lock:
+                    if state.agent is not None:
+                        state.saved_messages = list(state.agent.messages)
                     state.agent = None
+        self._persist_threads()
         return self.status()
 
     def list_threads(self) -> list[dict[str, Any]]:
@@ -189,6 +251,7 @@ class LingshuHub:
         )
         with self._lock:
             self.threads[tid] = state
+        self._persist_threads()
         return self._thread_summary(state)
 
     def get_thread(self, tid: str) -> dict[str, Any] | None:
@@ -198,7 +261,12 @@ class LingshuHub:
         with state.lock:
             events = [e.as_dict() for e in state.events]
             summary = self._thread_summary(state)
+            truncated = state.events_truncated
+            truncated_before_id = state.truncated_before_id
         summary["events"] = events
+        if truncated:
+            summary["truncated"] = True
+            summary["truncated_before_id"] = truncated_before_id
         with self._lock:
             pending = [a for a in self.approvals.values() if a.thread_id == tid and not a.event.is_set()]
         summary["approvals"] = [{"id": a.id, "reason": a.reason} for a in pending]
@@ -241,11 +309,16 @@ class LingshuHub:
         model = model.strip()
         if not model:
             raise ValueError("model 不能为空")
+        if len(model) > MAX_MODEL_LEN:
+            raise ValueError(f"model 过长（最多 {MAX_MODEL_LEN} 字符）")
         self.settings.model = model
         with self._lock:
             for state in self.threads.values():
                 with state.lock:
+                    if state.agent is not None:
+                        state.saved_messages = list(state.agent.messages)
                     state.agent = None
+        self._persist_threads()
         return self.status()
 
     def desktop_bootstrap(self) -> dict[str, Any]:
@@ -275,6 +348,7 @@ class LingshuHub:
             state.status = "running"
             if state.title in {"新会话", ""}:
                 state.title = text[:40]
+        self._persist_threads()
         worker = threading.Thread(target=self._run_ask, args=(state, text), daemon=True)
         worker.start()
         return self._thread_summary(state)
@@ -294,6 +368,8 @@ class LingshuHub:
             agent.ask(text)
             with state.lock:
                 state.status = "idle"
+                if state.agent is not None:
+                    state.saved_messages = list(state.agent.messages)
             self._push(state, "done", {"ok": True})
         except LLMError as exc:
             with state.lock:
@@ -321,7 +397,44 @@ class LingshuHub:
                 auto_approve=False,
                 on_event=on_event,
             )
+            # 切换工作目录/模型或重启后：还原历史消息，并刷新 system 中的 workdir
+            if state.saved_messages:
+                restored = list(state.saved_messages)
+                if restored and restored[0].get("role") == "system":
+                    restored[0] = {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT.format(workdir=str(self.settings.workdir)),
+                    }
+                    state.agent.messages = restored
+                else:
+                    state.agent.messages.extend(restored)
+                state.saved_messages = None
+            else:
+                # 无快照时从事件粗略重建对话（重启恢复）
+                rebuilt = self._messages_from_events(state)
+                if rebuilt:
+                    state.agent.messages = rebuilt
         return state.agent
+
+    def _messages_from_events(self, state: ThreadState) -> list[dict[str, Any]] | None:
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT.format(workdir=str(self.settings.workdir))}
+        ]
+        found = False
+        with state.lock:
+            events = list(state.events)
+        for ev in events:
+            if ev.kind == "user":
+                text = str((ev.payload or {}).get("text") or "")
+                if text:
+                    msgs.append({"role": "user", "content": text})
+                    found = True
+            elif ev.kind == "assistant":
+                text = str((ev.payload or {}).get("text") or "")
+                if text:
+                    msgs.append({"role": "assistant", "content": text})
+                    found = True
+        return msgs if found else None
 
     def _confirm(self, state: ThreadState, reason: str) -> bool:
         pending = PendingApproval(id=uuid.uuid4().hex[:10], thread_id=state.id, reason=reason)
@@ -329,6 +442,7 @@ class LingshuHub:
             self.approvals[pending.id] = pending
         with state.lock:
             state.status = "waiting_approval"
+        self._persist_threads()
         self._push(state, "approval", {"id": pending.id, "reason": reason})
         ok = pending.event.wait(timeout=300)
         with self._lock:
@@ -353,10 +467,94 @@ class LingshuHub:
             state.waiters.clear()
         for waiter in waiters:
             waiter.set()
+        self._persist_threads()
 
     def _get(self, tid: str) -> ThreadState | None:
         with self._lock:
             return self.threads.get(tid)
+
+    def _persist_threads(self) -> None:
+        with self._lock:
+            items = list(self.threads.values())
+        serializable = []
+        for state in items:
+            with state.lock:
+                # 运行中任务重启后标为 error（无法恢复进行中的 Agent 循环）
+                status = state.status
+                if status in {"running", "waiting_approval"}:
+                    status = "error"
+                serializable.append(
+                    {
+                        "id": state.id,
+                        "title": state.title,
+                        "created_at": state.created_at,
+                        "status": status,
+                        "seq": state.seq,
+                        "events_truncated": state.events_truncated,
+                        "truncated_before_id": state.truncated_before_id,
+                        "events": [e.as_dict() for e in state.events],
+                        "saved_messages": state.saved_messages
+                        or (list(state.agent.messages) if state.agent is not None else None),
+                    }
+                )
+        try:
+            _atomic_write_json(self.threads_path, {"threads": serializable})
+        except OSError:
+            pass
+
+    def _load_threads(self) -> None:
+        path = self.threads_path
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        raw = data.get("threads") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return
+        loaded: dict[str, ThreadState] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            if not tid:
+                continue
+            events: list[HubEvent] = []
+            for ev in item.get("events") or []:
+                if not isinstance(ev, dict):
+                    continue
+                try:
+                    events.append(
+                        HubEvent(
+                            id=int(ev.get("id") or 0),
+                            kind=str(ev.get("kind") or ""),
+                            payload=ev.get("payload") if isinstance(ev.get("payload"), dict) else {},
+                            ts=float(ev.get("ts") or time.time()),
+                        )
+                    )
+                except (TypeError, ValueError):
+                    continue
+            status = str(item.get("status") or "idle")
+            if status in {"running", "waiting_approval"}:
+                status = "error"
+            saved = item.get("saved_messages")
+            if saved is not None and not isinstance(saved, list):
+                saved = None
+            state = ThreadState(
+                id=tid,
+                title=str(item.get("title") or "会话"),
+                created_at=float(item.get("created_at") or time.time()),
+                status=status,
+                events=events,
+                seq=int(item.get("seq") or (events[-1].id if events else 0)),
+                events_truncated=bool(item.get("events_truncated")),
+                truncated_before_id=int(item.get("truncated_before_id") or 0),
+                saved_messages=saved,
+            )
+            loaded[tid] = state
+        with self._lock:
+            self.threads = loaded
 
     @staticmethod
     def _thread_summary(state: ThreadState) -> dict[str, Any]:

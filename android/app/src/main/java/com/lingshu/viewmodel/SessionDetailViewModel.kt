@@ -30,6 +30,9 @@ class SessionDetailViewModel(
 
     private val _sessionGone = MutableStateFlow(false)
     val sessionGone: StateFlow<Boolean> = _sessionGone
+
+    private val _truncatedNotice = MutableStateFlow<String?>(null)
+    val truncatedNotice: StateFlow<String?> = _truncatedNotice
     
     private var isObservingEvents = false
     
@@ -46,6 +49,10 @@ class SessionDetailViewModel(
                 _pendingApprovals.value = detail.approvals
                 _uiState.value = DetailUiState.Success(detail)
                 _sessionGone.value = false
+                if (detail.truncated) {
+                    _truncatedNotice.value =
+                        "较早的事件已截断（截断点 id=${detail.truncatedBeforeId}），界面只显示较新记录。"
+                }
                 
                 if (!isObservingEvents) {
                     startObservingEvents()
@@ -103,7 +110,12 @@ class SessionDetailViewModel(
                             _uiState.value = DetailUiState.Gone(error.message ?: "会话已失效")
                         }
                     }
-                    .collect { newEvents ->
+                    .collect { packet ->
+                        if (packet.truncated) {
+                            _truncatedNotice.value =
+                                "较早的事件已截断（截断点 id=${packet.truncatedBeforeId}），界面只显示较新记录。"
+                        }
+                        val newEvents = packet.events
                         val currentEvents = _events.value
                         val allEvents = (currentEvents + newEvents).distinctBy { it.id }
                         _events.value = allEvents.sortedBy { it.id }

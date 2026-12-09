@@ -7,6 +7,8 @@
     status: null,
     connection: null,
     pendingApprovalId: null,
+    pendingApprovalReason: "",
+    listTimer: null,
   };
 
   const el = {
@@ -29,6 +31,9 @@
     approvalReason: document.getElementById("approval-reason"),
     btnApprove: document.getElementById("btn-approve"),
     btnReject: document.getElementById("btn-reject"),
+    approvalBanner: document.getElementById("approval-banner"),
+    btnReopenApproval: document.getElementById("btn-reopen-approval"),
+    truncateBanner: document.getElementById("truncate-banner"),
     qrcode: document.getElementById("qrcode"),
     connHost: document.getElementById("conn-host"),
     connPort: document.getElementById("conn-port"),
@@ -47,6 +52,7 @@
     approval_resolved: "审批结果",
     done: "完成",
     error: "错误",
+    notice: "提示",
   };
 
   async function api(path, options = {}) {
@@ -55,7 +61,7 @@
       options.headers || {}
     );
     if (state.token) headers["X-Lingshu-Token"] = state.token;
-    const res = await fetch(path, { ...options, headers });
+    const res = await fetch(path, { ...options, headers, credentials: "same-origin" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || `请求失败 (${res.status})`);
@@ -129,20 +135,47 @@
     el.btnSend.disabled = !on;
   }
 
+  function updateApprovalBanner() {
+    if (!el.approvalBanner) return;
+    if (state.pendingApprovalId) {
+      el.approvalBanner.hidden = false;
+      el.approvalBanner.querySelector(".text").textContent = "有 1 条待审批";
+    } else {
+      el.approvalBanner.hidden = true;
+    }
+  }
+
+  function showTruncationNotice(beforeId) {
+    if (el.truncateBanner) {
+      el.truncateBanner.hidden = false;
+      el.truncateBanner.textContent = `较早的事件已截断（截断点 id=${beforeId}），界面只显示较新记录。`;
+    }
+    appendEvent(el.chatLog, {
+      kind: "notice",
+      payload: { message: `较早的事件已截断（截断点 id=${beforeId}）` },
+    });
+  }
+
   async function bootstrap() {
     const boot = await api("/v1/desktop/bootstrap");
     state.token = boot.token;
     await refreshStatus();
     await refreshThreads();
     await refreshConnection();
+    if (!state.listTimer) {
+      state.listTimer = setInterval(() => {
+        refreshThreads().catch(() => {});
+      }, 3000);
+    }
   }
 
   async function refreshStatus() {
     state.status = await api("/v1/status");
     const s = state.status;
-    el.topMeta.textContent = `模型 ${s.model} · 密钥 ${s.has_api_key ? "已配置" : "未配置"} · 手机 ${s.device_count} 台`;
+    const mockTag = s.mock ? "（mock）" : "";
+    el.topMeta.textContent = `模型 ${s.model}${mockTag} · 密钥 ${s.has_api_key ? "已配置" : "未配置"} · 手机 ${s.device_count} 台`;
     el.workdirInput.value = s.workdir || "";
-    el.workdirLabel.textContent = `工作目录 · ${s.host || ""}`;
+    el.workdirLabel.textContent = `工作目录 · ${s.workdir || ""}`;
   }
 
   async function refreshThreads() {
@@ -176,14 +209,21 @@
     state.threadId = id;
     state.lastEventId = 0;
     state.polling = false;
+    state.pendingApprovalId = null;
+    state.pendingApprovalReason = "";
+    updateApprovalBanner();
     el.chatLog.innerHTML = "";
     el.reviewLog.innerHTML = "";
+    if (el.truncateBanner) el.truncateBanner.hidden = true;
     setComposerEnabled(true);
     await refreshThreads();
     const detail = await api(`/v1/threads/${id}`);
     el.threadTitle.textContent = detail.title || "会话";
     el.threadStatus.textContent = statusLabel(detail.status);
     el.threadStatus.className = `badge ${detail.status || ""}`;
+    if (detail.truncated) {
+      showTruncationNotice(detail.truncated_before_id || 0);
+    }
     for (const event of detail.events || []) {
       handleEvent(event, { initial: true });
       state.lastEventId = Math.max(state.lastEventId, event.id || 0);
@@ -207,6 +247,12 @@
     if (kind === "approval" && event.payload && event.payload.id) {
       showApproval(event.payload.id, event.payload.reason || "");
     }
+    if (kind === "approval_resolved") {
+      state.pendingApprovalId = null;
+      state.pendingApprovalReason = "";
+      updateApprovalBanner();
+      if (el.approvalDialog.open) el.approvalDialog.close();
+    }
     if (kind === "done" || kind === "error" || kind === "approval_resolved") {
       refreshThreads().catch(() => {});
       if (state.threadId) {
@@ -222,7 +268,9 @@
 
   function showApproval(id, reason) {
     state.pendingApprovalId = id;
-    el.approvalReason.textContent = reason || "危险命令需要确认";
+    state.pendingApprovalReason = reason || "危险命令需要确认";
+    el.approvalReason.textContent = state.pendingApprovalReason;
+    updateApprovalBanner();
     if (!el.approvalDialog.open) el.approvalDialog.showModal();
   }
 
@@ -233,6 +281,9 @@
     while (state.polling && state.threadId === tid) {
       try {
         const data = await api(`/v1/threads/${tid}/events?after=${state.lastEventId}`);
+        if (data.truncated) {
+          showTruncationNotice(data.truncated_before_id || 0);
+        }
         for (const event of data.events || []) {
           handleEvent(event);
           state.lastEventId = Math.max(state.lastEventId, event.id || 0);
@@ -287,7 +338,7 @@
         body: JSON.stringify({ workdir }),
       });
       await refreshStatus();
-      alert("已切换工作目录。新任务将使用该目录。");
+      alert("已切换工作目录。已有会话会保留上下文，新任务使用该目录。");
     } catch (err) {
       alert(err.message);
     }
@@ -306,6 +357,8 @@
     if (!state.pendingApprovalId) return;
     const id = state.pendingApprovalId;
     state.pendingApprovalId = null;
+    state.pendingApprovalReason = "";
+    updateApprovalBanner();
     el.approvalDialog.close();
     try {
       await api(`/v1/approvals/${id}`, {
@@ -319,6 +372,22 @@
 
   el.btnApprove.addEventListener("click", () => resolveApproval(true));
   el.btnReject.addEventListener("click", () => resolveApproval(false));
+
+  // Esc 关闭后仍保留待审批提示，并可重新打开
+  el.approvalDialog.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    el.approvalDialog.close();
+    updateApprovalBanner();
+  });
+
+  if (el.btnReopenApproval) {
+    el.btnReopenApproval.addEventListener("click", () => {
+      if (state.pendingApprovalId) {
+        el.approvalReason.textContent = state.pendingApprovalReason || "危险命令需要确认";
+        if (!el.approvalDialog.open) el.approvalDialog.showModal();
+      }
+    });
+  }
 
   bootstrap().catch((err) => {
     el.topMeta.textContent = `启动失败：${err.message}`;
