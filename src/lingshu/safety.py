@@ -257,9 +257,15 @@ def _strip_benign_redirects(text: str) -> str:
 
 
 def _has_unquoted_redirect(text: str) -> bool:
-    """检测引号外的重定向操作符（>>? / >| / <…），尊重反斜杠转义。"""
+    """检测引号外的重定向操作符（>>? / >| / <…），尊重反斜杠转义。
+
+    识别 bash/zsh 的 ANSI-C 引号 ``$'...'`` 与 ``$"..."``：其中 ``\\`` 转义
+    下一字符（含 ``\\'``），避免把引号外的 ``>`` 误判为引号内内容。
+    dash 不支持 ANSI-C；与 bash 语义不一致时按更严格（能看见重定向）处理。
+    """
     i = 0
     n = len(text)
+    # quote: "'" / '"' / "$'" / '$"'
     quote: str | None = None
     while i < n:
         c = text[i]
@@ -268,16 +274,23 @@ def _has_unquoted_redirect(text: str) -> bool:
                 quote = None
             i += 1
             continue
-        if quote == '"':
+        if quote in {'"', "$'", '$"'}:
+            # 双引号 / ANSI-C / $"..."：反斜杠转义下一字符
             if c == "\\" and i + 1 < n:
                 i += 2
                 continue
-            if c == '"':
+            end = "'" if quote == "$'" else '"'
+            if c == end:
                 quote = None
             i += 1
             continue
         if c == "\\":
             i += 2 if i + 1 < n else 1
+            continue
+        # bash/zsh：$'...' / $"..."
+        if c == "$" and i + 1 < n and text[i + 1] in {"'", '"'}:
+            quote = "$" + text[i + 1]
+            i += 2
             continue
         if c in {'"', "'"}:
             quote = c
@@ -300,16 +313,18 @@ def _has_unquoted_redirect(text: str) -> bool:
 def _split_shell_segments(text: str) -> list[str]:
     """按 shell 命令分隔符拆段：&&、||、|、;、单个 &、换行（含 \\r\\n）。
 
-    词法尽量贴近 POSIX：
+    词法尽量贴近 POSIX，并对 bash/zsh 扩展取更严格结果：
     - 引号内的换行与 & / ; / | 是字面量；
     - 引号外的反斜杠让下一字符变字面量；`\\`+换行是续行（删除而非分隔）；
     - `#` 仅在词首（未被转义）时开始注释；
+    - 识别 ``$'...'`` / ``$"..."``（ANSI-C / 本地化双引号）：内部 ``\\`` 转义下一字符；
     - 不拆开重定向中的 &：2>&1、&>、>&。
     """
     segments: list[str] = []
     buf: list[str] = []
     i = 0
     n = len(text)
+    # quote: "'" / '"' / "$'" / '$"'
     quote: str | None = None
     in_word = False
 
@@ -326,11 +341,18 @@ def _split_shell_segments(text: str) -> list[str]:
 
         if quote is not None:
             buf.append(c)
-            if c == "\\" and quote == '"' and i + 1 < n:
+            if quote == "'":
+                if c == "'":
+                    quote = None
+                i += 1
+                continue
+            # '"' / "$'" / '$"'：反斜杠转义
+            if c == "\\" and i + 1 < n:
                 buf.append(text[i + 1])
                 i += 2
                 continue
-            if c == quote:
+            end = "'" if quote == "$'" else '"'
+            if c == end:
                 quote = None
             i += 1
             continue
@@ -353,6 +375,15 @@ def _split_shell_segments(text: str) -> list[str]:
                 continue
             buf.append(c)
             buf.append(nxt)
+            in_word = True
+            i += 2
+            continue
+
+        # bash/zsh ANSI-C / $"..."（相对 dash 取更严：按可转义引号解析）
+        if c == "$" and i + 1 < n and text[i + 1] in {"'", '"'}:
+            quote = "$" + text[i + 1]
+            buf.append(c)
+            buf.append(text[i + 1])
             in_word = True
             i += 2
             continue
@@ -953,9 +984,12 @@ def _gnu_long_uniquely_matches(name: str, targets: set[str], all_options: set[st
 
     例如 sort 的 ``--o`` / ``--ou`` 唯一对应 ``--output``；``--c`` 同时前缀
     ``--check`` 与 ``--compress-program`` 时不算唯一（GNU 会报 ambiguous）。
+    精确全名优先（``--output`` 即使还有 ``--output-indicator-*`` 也算命中）。
     """
     if not name.startswith("--") or name == "--":
         return False
+    if name in all_options:
+        return name in targets
     matches = [opt for opt in all_options if opt.startswith(name)]
     return len(matches) == 1 and matches[0] in targets
 
@@ -1104,11 +1138,180 @@ def _is_safe_sort(tokens: list[str]) -> bool:
     return True
 
 
+# less(1) 长选项（用于 --log-file / --LOG-FILE 唯一前缀；大小写敏感）
+_LESS_LONG_OPTIONS = {
+    "--help",
+    "--version",
+    "--quiet",
+    "--silent",
+    "--tilde",
+    "--chop-long-lines",
+    "--exit-on-eof",
+    "--ignore-case",
+    "--IGNORE-CASE",
+    "--quit-if-one-screen",
+    "--RAW-CONTROL-CHARS",
+    "--raw-control-chars",
+    "--squeeze-blank-lines",
+    "--status-column",
+    "--underline-special",
+    "--tabs",
+    "--search-skip-screen",
+    "--window",
+    "--buffers",
+    "--clear-screen",
+    "--CLEAR-SCREEN",
+    "--dumb",
+    "--quit-at-eof",
+    "--QUIT-AT-EOF",
+    "--shift",
+    "--line-numbers",
+    "--log-file",
+    "--LOG-FILE",
+    "--follow-name",
+    "--hilite-unread",
+    "--HILITE-UNREAD",
+    "--no-init",
+    "--no-keypad",
+    "--old-bot",
+    "--pattern",
+    "--prompt",
+    "--quit-on-intr",
+    "--redraw-on-quit",
+    "--rscroll",
+    "--save-marks",
+    "--incsearch",
+    "--use-backslash",
+    "--wheel-lines",
+    "--wordwrap",
+}
+_LESS_DANGEROUS_LONG = {"--log-file", "--LOG-FILE"}
+
+# file(1) 长选项（用于 --compile 唯一前缀；--c 同时前缀 compile/checking-printout 不算唯一）
+_FILE_LONG_OPTIONS = {
+    "--help",
+    "--version",
+    "--magic-file",
+    "--uncompress",
+    "--uncompress-noreport",
+    "--brief",
+    "--checking-printout",
+    "--exclude",
+    "--exclude-quiet",
+    "--files-from",
+    "--separator",
+    "--mime",
+    "--apple",
+    "--extension",
+    "--mime-type",
+    "--mime-encoding",
+    "--keep-going",
+    "--list",
+    "--dereference",
+    "--no-dereference",
+    "--no-buffer",
+    "--no-pad",
+    "--print0",
+    "--preserve-date",
+    "--parameter",
+    "--compile",
+}
+_FILE_DANGEROUS_LONG = {"--compile"}
+
+# git diff/log/show 常见长选项（用于 --ext-diff / --textconv 唯一前缀；勿误伤 --text）
+_GIT_DIFF_LONG_OPTIONS = {
+    "--cached",
+    "--staged",
+    "--no-index",
+    "--exit-code",
+    "--quiet",
+    "--raw",
+    "--patch",
+    "--no-patch",
+    "--unified",
+    "--output",
+    "--output-indicator-new",
+    "--output-indicator-old",
+    "--output-indicator-context",
+    "--stat",
+    "--compact-summary",
+    "--numstat",
+    "--shortstat",
+    "--dirstat",
+    "--summary",
+    "--name-only",
+    "--name-status",
+    "--color",
+    "--no-color",
+    "--color-moved",
+    "--no-color-moved",
+    "--word-diff",
+    "--word-diff-regex",
+    "--color-words",
+    "--no-renames",
+    "--rename-empty",
+    "--no-rename-empty",
+    "--check",
+    "--ws-error-highlight",
+    "--full-index",
+    "--binary",
+    "--abbrev",
+    "--break-rewrites",
+    "--find-renames",
+    "--find-copies",
+    "--find-copies-harder",
+    "--irreversible-delete",
+    "--diff-filter",
+    "--find-object",
+    "--pickaxe-all",
+    "--pickaxe-regex",
+    "--relative",
+    "--no-relative",
+    "--text",
+    "--no-text",
+    "--ext-diff",
+    "--no-ext-diff",
+    "--textconv",
+    "--no-textconv",
+    "--ignore-space-at-eol",
+    "--ignore-space-change",
+    "--ignore-all-space",
+    "--ignore-blank-lines",
+    "--ignore-cr-at-eol",
+    "--ignore-matching-lines",
+    "--inter-hunk-context",
+    "--function-context",
+    "--exit-code",
+    "--quiet",
+    "--ext-diff",
+    "--textconv",
+    "--indent-heuristic",
+    "--no-indent-heuristic",
+    "--histogram",
+    "--diff-algorithm",
+    "--anchored",
+    "--word-diff",
+    "--patch-with-stat",
+    "--patch-with-raw",
+    "--base",
+    "--ours",
+    "--theirs",
+    "--merge-base",
+}
+_GIT_DIFF_DANGEROUS_LONG = {"--ext-diff", "--textconv", "--output"}
+
+
 def _is_safe_less(tokens: list[str]) -> bool:
     for t in tokens[1:]:
-        if t in {"-o", "-O", "--log-file"} or t.startswith("--log-file="):
+        if t in {"-o", "-O"} or t.startswith("-o") or t.startswith("-O"):
             return False
-        if t.startswith("-o") or t.startswith("-O"):
+        if t.startswith("--"):
+            name = t.partition("=")[0]
+            if _gnu_long_uniquely_matches(name, _LESS_DANGEROUS_LONG, _LESS_LONG_OPTIONS):
+                return False
+            continue
+        # +command / +!shell：可触发编辑器命令，保守需确认
+        if t.startswith("+") and "!" in t:
             return False
     return True
 
@@ -1124,8 +1327,16 @@ def _is_safe_rg(tokens: list[str]) -> bool:
 
 def _is_safe_file_cmd(tokens: list[str]) -> bool:
     for t in tokens[1:]:
-        if t in {"-C", "--compile"}:
-            return False
+        if t.startswith("--"):
+            name = t.partition("=")[0]
+            # --comp / --com 唯一对应 --compile；ambiguous 的 --c 不拦截
+            if _gnu_long_uniquely_matches(name, _FILE_DANGEROUS_LONG, _FILE_LONG_OPTIONS):
+                return False
+            continue
+        if t.startswith("-") and not t.startswith("--"):
+            # 短选项簇：-Cm / -bC / -mC 中的大写 C 为 --compile
+            if "C" in t[1:]:
+                return False
     return True
 
 
@@ -1233,9 +1444,12 @@ def _is_safe_git(tokens: list[str]) -> bool:
         return _is_safe_git_config(tokens)
     if sub in {"diff", "log", "show"}:
         for t in tokens[2:]:
-            if t == "--output" or t.startswith("--output="):
-                return False
-            if t in {"--ext-diff", "--textconv"}:
+            if not t.startswith("--"):
+                continue
+            name = t.partition("=")[0]
+            # --ext / --textc 等唯一前缀 → --ext-diff / --textconv；
+            # --text 同时前缀 --text 与 --textconv，不算唯一，仍放行
+            if _gnu_long_uniquely_matches(name, _GIT_DIFF_DANGEROUS_LONG, _GIT_DIFF_LONG_OPTIONS):
                 return False
     if sub == "grep":
         for t in tokens[2:]:
@@ -1317,8 +1531,85 @@ def _is_safe_python(tokens: list[str]) -> bool:
     return False
 
 
+def _awk_word_at(text: str, start: int, word: str) -> bool:
+    """text[start:] 是否以独立词 word 开头（两侧非标识符字符）。"""
+    n = len(word)
+    if start + n > len(text) or text[start : start + n] != word:
+        return False
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return False
+    end = start + n
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        return False
+    return True
+
+
+def _awk_skip_string(text: str, i: int) -> int:
+    """跳过从 i 起的 awk 字符串字面量（单/双引号），返回越过结尾引号后的下标。"""
+    n = len(text)
+    quote = text[i]
+    i += 1
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _awk_print_stmt_has_redirect(text: str, i: int) -> bool:
+    """从 print/printf 关键字之后扫描到语句结束，是否出现输出重定向 > / >>。
+
+    ``>=`` 视为比较运算符，不算重定向。字符串内的 ``>`` 忽略。
+    """
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in ";}":
+            return False
+        if c in {"'", '"'}:
+            i = _awk_skip_string(text, i)
+            continue
+        if c == ">":
+            if i + 1 < n and text[i + 1] == ">":
+                return True
+            if i + 1 < n and text[i + 1] == "=":
+                i += 2
+                continue
+            return True
+        i += 1
+    return False
+
+
+def _awk_has_print_redirect(text: str) -> bool:
+    """检测 awk 程序中 print/printf 的输出重定向；普通比较 ``$1 > 3`` 不触发。"""
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in {"'", '"'}:
+            i = _awk_skip_string(text, i)
+            continue
+        # 先匹配更长的 printf，避免被 print 前缀吃掉
+        if _awk_word_at(text, i, "printf"):
+            if _awk_print_stmt_has_redirect(text, i + 6):
+                return True
+            i += 6
+            continue
+        if _awk_word_at(text, i, "print"):
+            if _awk_print_stmt_has_redirect(text, i + 5):
+                return True
+            i += 5
+            continue
+        i += 1
+    return False
+
+
 def _is_safe_awk(tokens: list[str]) -> bool:
-    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l 的需确认。"""
+    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l、print 重定向、-f 的需确认。"""
     joined = " ".join(tokens[1:])
     if re.search(r"\bsystem\s*\(", joined, re.I):
         return False
@@ -1326,12 +1617,20 @@ def _is_safe_awk(tokens: list[str]) -> bool:
         return False
     if "|" in joined:
         return False
+    # 仅拦 print/printf 的 > / >> 输出重定向，不误伤比较运算符
+    if _awk_has_print_redirect(joined):
+        return False
     i = 1
     while i < len(tokens):
         t = tokens[i]
         if t in {"-l", "--load"} or t.startswith("--load="):
             return False
         if t.startswith("-l") and not t.startswith("--") and len(t) > 2:
+            return False
+        # 外部程序文件内容不可见
+        if t in {"-f", "--file"} or t.startswith("--file="):
+            return False
+        if t.startswith("-f") and not t.startswith("--") and len(t) > 2:
             return False
         if t in {"-i", "--include"}:
             if i + 1 < len(tokens) and tokens[i + 1].lower() == "inplace":
