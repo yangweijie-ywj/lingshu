@@ -371,9 +371,11 @@ def _is_safe_sed(tokens: list[str]) -> bool:
         t = tokens[i]
         if t == "-i" or t.startswith("-i") or t in {"--in-place"} or t.startswith("--in-place="):
             return False
-        if t in {"-f", "--file"}:
+        # -f / -f- / -fscript / -nf / --file / --file=- ：脚本文件（含 stdin）内容不可见
+        if t in {"-f", "--file"} or t.startswith("-f") or t.startswith("--file="):
             return False
-        if t.startswith("--file="):
+        if t.startswith("-") and not t.startswith("--") and t != "-" and "f" in t[1:]:
+            # 短选项粘连含 f：如 -nf、-rf（GNU sed 无 -rf，保守需确认）
             return False
         if t in {"-e", "--expression"}:
             has_expr = True
@@ -400,27 +402,68 @@ def _is_safe_sed(tokens: list[str]) -> bool:
     return not any(_sed_script_has_exec(s) for s in scripts)
 
 
+def _curl_wget_is_stdout_target(value: str) -> bool:
+    return value == "-"
+
+
 def _is_safe_curl_wget(tokens: list[str]) -> bool:
-    """允许只读拉取；写入本地文件的输出选项需确认。"""
-    for t in tokens[1:]:
-        if t in {
-            "-o",
-            "-O",
-            "--output",
-            "--remote-name",
-            "--remote-name-all",
-            "--output-document",
-            "--output-file",  # wget 日志文件也会写本地
-            "--output-dir",
-        }:
-            return False
-        if (
-            t.startswith("--output=")
-            or t.startswith("--output-document=")
-            or t.startswith("--output-file=")
-            or t.startswith("--output-dir=")
-        ):
-            return False
+    """允许只读拉取；写入本地文件的输出选项（含短选项粘连）需确认。
+
+    wget -O- / -O -（stdout）可放行；curl -O 会按远程名写文件，需确认。
+    """
+    base = _command_base(tokens[0])
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            write_long = {
+                "--output",
+                "--remote-name",
+                "--remote-name-all",
+                "--output-document",
+                "--output-file",
+                "--output-dir",
+            }
+            if name in write_long:
+                # 显式写到 stdout 的长选项可放行
+                if name in {"--output", "--output-document"}:
+                    if eq and _curl_wget_is_stdout_target(val):
+                        i += 1
+                        continue
+                    if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                        i += 2
+                        continue
+                return False
+            i += 1
+            continue
+        if t == "-" or not t.startswith("-"):
+            i += 1
+            continue
+        # 短选项簇：-sLo / -of / -OJ / -Of / -O-
+        opts = t[1:]
+        j = 0
+        while j < len(opts):
+            c = opts[j]
+            if base == "curl" and c == "O":
+                # -O / -OJ：按远程文件名写入本地
+                return False
+            if (base == "curl" and c == "o") or (base == "wget" and c in {"o", "O"}):
+                rest = opts[j + 1 :]
+                if rest:
+                    # 粘连：-of / -Of / -O-；仅 -O- / -o- 为 stdout
+                    if _curl_wget_is_stdout_target(rest):
+                        j = len(opts)
+                        break
+                    return False
+                # 参数在下一 token：-o f / -O f / -O -
+                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    i += 1
+                    j = len(opts)
+                    break
+                return False
+            j += 1
+        i += 1
     return True
 
 
@@ -633,6 +676,8 @@ def inspect_shell(command: str) -> ShellDecision:
         for pat in _DENY:
             if pat.search(raw):
                 return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {raw}")
-    if is_allowlisted_command(text) or is_allowlisted_command(raw):
+    # 规范化会去掉引号再空格拼接，可能把带空格的脚本拆碎后误判为安全。
+    # 因此原文与规范化结果都必须可放行才直接放行（deny 仍两侧检查，保留 r\m 等规范化）。
+    if is_allowlisted_command(text) and is_allowlisted_command(raw):
         return ShellDecision(True, False, "")
     return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")
