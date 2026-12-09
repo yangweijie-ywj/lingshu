@@ -342,6 +342,135 @@ def _is_safe_awk(tokens: list[str]) -> bool:
     return True
 
 
+def _curl_wget_is_stdout_target(value: str) -> bool:
+    return value == "-"
+
+
+def _is_safe_wget(tokens: list[str]) -> bool:
+    """wget 默认把内容写成当前目录文件，故默认需确认。
+
+    仅当明确输出到标准输出（-O- / -O - / --output-document=-）且无其它写文件选项时放行。
+    """
+    has_stdout = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            if name == "--output-document":
+                if eq and _curl_wget_is_stdout_target(val):
+                    has_stdout = True
+                    i += 1
+                    continue
+                if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    has_stdout = True
+                    i += 2
+                    continue
+                return False
+            if name in {
+                "--output-file",
+                "--append-output",
+                "--directory-prefix",
+            }:
+                return False
+            i += 1
+            continue
+        if t == "-" or not t.startswith("-"):
+            i += 1
+            continue
+        opts = t[1:]
+        j = 0
+        while j < len(opts):
+            c = opts[j]
+            if c == "O":
+                rest = opts[j + 1 :]
+                if rest:
+                    if _curl_wget_is_stdout_target(rest):
+                        has_stdout = True
+                        j = len(opts)
+                        break
+                    return False
+                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    has_stdout = True
+                    i += 1
+                    j = len(opts)
+                    break
+                return False
+            # -o 日志、-a 追加日志、-P 目录前缀：都会写本地
+            if c in {"o", "a", "P"}:
+                return False
+            j += 1
+        i += 1
+    return has_stdout
+
+
+def _is_safe_curl(tokens: list[str]) -> bool:
+    """curl 默认打到 stdout，可放行；写本地文件或 -K/--config 外置配置需确认。"""
+    write_long = {
+        "--output",
+        "--remote-name",
+        "--remote-name-all",
+        "--output-dir",
+        "--cookie-jar",
+        "--dump-header",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "--config",  # 配置文件可含 output，内容不可见
+    }
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            name, eq, val = t.partition("=")
+            if name in write_long:
+                if name == "--output":
+                    if eq and _curl_wget_is_stdout_target(val):
+                        i += 1
+                        continue
+                    if not eq and i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                        i += 2
+                        continue
+                return False
+            i += 1
+            continue
+        if t == "-" or not t.startswith("-"):
+            i += 1
+            continue
+        # 短选项簇：-sLo / -of / -OJ / -c / -D / -K
+        opts = t[1:]
+        j = 0
+        while j < len(opts):
+            c = opts[j]
+            if c == "O":
+                return False
+            # -c cookie-jar、-D dump-header、-K/--config：写文件或外置配置
+            if c in {"c", "D", "K"}:
+                return False
+            if c == "o":
+                rest = opts[j + 1 :]
+                if rest:
+                    if _curl_wget_is_stdout_target(rest):
+                        j = len(opts)
+                        break
+                    return False
+                if i + 1 < len(tokens) and _curl_wget_is_stdout_target(tokens[i + 1]):
+                    i += 1
+                    j = len(opts)
+                    break
+                return False
+            j += 1
+        i += 1
+    return True
+
+
+def _is_safe_curl_wget(tokens: list[str]) -> bool:
+    base = _command_base(tokens[0])
+    if base == "wget":
+        return _is_safe_wget(tokens)
+    return _is_safe_curl(tokens)
+
+
 def _is_safe_git(tokens: list[str]) -> bool:
     if len(tokens) < 2:
         return False
@@ -485,10 +614,9 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
             "env",
             "help",
         }
-    if base in {"make", "gmake"}:
-        return True
-    if base in {"mvn", "gradle", "gradlew"}:
-        return True
+    # make/gmake/mvn/gradle/gradlew：构建文件/插件可删文件，默认需确认
+    if base in {"make", "gmake", "mvn", "gradle", "gradlew"}:
+        return False
     if base in {"ruff", "black", "isort", "mypy", "flake8", "pylint", "pytest"}:
         return True
     if base in {"docker"}:
@@ -505,9 +633,11 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
             "tag",
             "help",
         }
+    # sed：脚本可含 e 执行 / w 写文件 / -f 外置脚本等，默认需确认（只读替换一并确认，可接受）
     if base in {"sed"}:
-        # 原地编辑需确认
-        return not any(t == "-i" or t.startswith("-i") for t in tokens[1:])
+        return False
+    if base in {"curl", "wget"}:
+        return _is_safe_curl_wget(tokens)
     if base in {"find"}:
         joined = " ".join(tokens[1:]).lower()
         if re.search(r"(^|\s)-(delete|exec|execdir)(\s|$)", joined):
@@ -551,6 +681,8 @@ def inspect_shell(command: str) -> ShellDecision:
         for pat in _DENY:
             if pat.search(raw):
                 return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {raw}")
-    if is_allowlisted_command(text) or is_allowlisted_command(raw):
+    # 规范化会去掉引号再空格拼接，可能把带空格的脚本拆碎后误判为安全。
+    # 因此原文与规范化结果都必须可放行才直接放行（deny 仍两侧检查，保留 r\m 等规范化）。
+    if is_allowlisted_command(text) and is_allowlisted_command(raw):
         return ShellDecision(True, False, "")
     return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")

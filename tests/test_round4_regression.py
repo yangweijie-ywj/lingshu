@@ -164,7 +164,7 @@ def test_bug42_dev_commands_still_pass() -> None:
         "pip install -r requirements.txt",
         "cargo build",
         "go test ./...",
-        "make test",
+        # make/mvn/gradle 构建文件不可见，第五轮改为默认需确认（见 test_round5）
         "ruff check .",
         "black .",
         "git pull",
@@ -178,7 +178,6 @@ def test_bug42_dev_commands_still_pass() -> None:
         "git stash",
         "curl https://example.com",
         "docker build .",
-        "mvn test",
         "echo hello > /dev/null",
         "ls 2>/dev/null",
         "ls -la",

@@ -277,7 +277,16 @@ def cloud_cmd(
     console.print(f"  模式        {'mock' if mock else '生产'}")
     if not mock:
         console.print("需要用户在设置中配置自己的模型 API Key。")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # 未开启 LINGSHU_TRUST_PROXY 时关闭 uvicorn 的 proxy_headers，
+    # 避免默认信任本机 X-Forwarded-For 改写 request.client.host（BUG-49）。
+    trust_proxy = os.environ.get("LINGSHU_TRUST_PROXY", "").strip() == "1"
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        proxy_headers=trust_proxy,
+    )
 
 
 @commands.command("phone-link")
