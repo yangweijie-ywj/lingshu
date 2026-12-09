@@ -1,6 +1,7 @@
 package com.lingshu.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lingshu.api.ApiClient
 import com.lingshu.api.StatusResponse
@@ -27,7 +28,7 @@ class SessionsViewModel(
     val modelSwitchState: StateFlow<ModelSwitchState> = _modelSwitchState
 
     init {
-        // 冷启动进入会话页时，从本地配对信息恢复 API 客户端
+        // 冷启动进入会话页时，在发请求前恢复配对地址与口令
         prefsManager?.let { prefs ->
             if (prefs.isPaired) {
                 ApiClient.setBaseUrl(prefs.host, prefs.port)
@@ -40,7 +41,6 @@ class SessionsViewModel(
         viewModelScope.launch {
             _uiState.value = SessionsUiState.Loading
             
-            // 同时加载状态和会话列表
             val statusResult = repository.getStatus()
             statusResult.onSuccess { _status.value = it }
             
@@ -63,7 +63,6 @@ class SessionsViewModel(
         viewModelScope.launch {
             val result = repository.createThread(title)
             result.onSuccess {
-                // 重新加载列表
                 loadSessions()
             }
         }
@@ -109,6 +108,16 @@ class SessionsViewModel(
             message.startsWith("HTTP 400") -> message.substringAfter(": ").ifBlank { "请求无效" }
             message.isNotEmpty() -> message
             else -> fallback
+        }
+    }
+
+    class Factory(
+        private val repository: LingshuRepository,
+        private val prefsManager: PreferencesManager
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return SessionsViewModel(repository, prefsManager) as T
         }
     }
 }

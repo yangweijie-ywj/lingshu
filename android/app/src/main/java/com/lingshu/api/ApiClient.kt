@@ -1,5 +1,6 @@
 package com.lingshu.api
 
+import com.lingshu.BuildConfig
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -22,6 +23,13 @@ object ApiClient {
         currentBaseUrl = "http://$host:$port"
         retrofit = null // 重新构建
     }
+
+    fun ensureBaseUrl(host: String, port: Int) {
+        val next = "http://$host:$port"
+        if (currentBaseUrl != next) {
+            setBaseUrl(host, port)
+        }
+    }
     
     fun getApi(): LingshuApi {
         if (retrofit == null) {
@@ -31,8 +39,20 @@ object ApiClient {
     }
     
     private fun createRetrofit(): Retrofit {
-        val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+        val loggingInterceptor = HttpLoggingInterceptor { message ->
+            // 避免认证头和邀请码进入日志
+            val redacted = message
+                .replace(Regex("""(?i)(x-lingshu-token\s*[:=]\s*)\S+"""), "$1***")
+                .replace(Regex("""(?i)(authorization\s*[:=]\s*bearer\s+)\S+"""), "$1***")
+                .replace(Regex("""(?i)("invite"\s*:\s*")[^"]*(")"""), "$1***$2")
+                .replace(Regex("""(?i)("token"\s*:\s*")[^"]*(")"""), "$1***$2")
+            android.util.Log.d("LingshuHttp", redacted)
+        }.apply {
+            level = if (BuildConfig.DEBUG) {
+                HttpLoggingInterceptor.Level.BASIC
+            } else {
+                HttpLoggingInterceptor.Level.NONE
+            }
         }
         
         val authInterceptor = Interceptor { chain ->
@@ -55,7 +75,7 @@ object ApiClient {
             .build()
         
         return Retrofit.Builder()
-            .baseUrl(currentBaseUrl)
+            .baseUrl("$currentBaseUrl/")
             .client(client)
             .addConverterFactory(GsonConverterFactory.create())
             .build()

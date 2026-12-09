@@ -133,7 +133,9 @@ def scripted_write_hello() -> LLMClient:
             tools: list[dict[str, Any]] | None = None,
             on_text: Callable[[str], None] | None = None,
         ) -> ChatResult:
-            if len(messages) == 2:
+            # 以最后一条是否为用户消息判断是否首次调工具，避免第二次任务不再写文件
+            last = messages[-1] if messages else {}
+            if last.get("role") == "user":
                 args = json.dumps({"path": "hello.txt", "content": "你好，世界！\n"}, ensure_ascii=False)
                 return ChatResult(
                     content="",

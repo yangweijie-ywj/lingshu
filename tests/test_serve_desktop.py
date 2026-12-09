@@ -48,7 +48,9 @@ def test_desktop_bootstrap_localhost_only(hub_server) -> None:
             headers={"X-Lingshu-Token": data["token"]},
         )
         assert st.status_code == 200
-        assert st.json()["model"] == "mock"
+        body = st.json()
+        assert body["model"] == "mock-model"
+        assert body["mock"] is True
 
 
 def test_connection_and_app_ui(hub_server) -> None:
