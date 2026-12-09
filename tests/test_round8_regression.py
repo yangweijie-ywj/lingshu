@@ -58,17 +58,35 @@ def test_bug59_dollar_double_quote_separator_need_confirm() -> None:
 def test_bug60_awk_program_redirect_need_confirm() -> None:
     for cmd in [
         """awk '{print > "out"}' in""",
-        """awk '{print $0 > "out.txt"}' in""",
+        """awk '{print >> "out"}' in""",
+        """awk '{print>"out"}'""",
         """awk 'BEGIN{printf "x" > "out"}'""",
+        """awk '{printf "%s", $0 > "out"}'""",
+        """awk '{print $0 > "out.txt"}' in""",
+        """awk '{print $1 > 3}'""",
         """gawk '{print > "out"}' in""",
         """mawk '{print > "out"}' in""",
-        """awk '{print >> "out"}' in""",
         """env awk '{print > "out"}' in""",
         "awk -f prog.awk in",
         "awk -fprog.awk in",
         "gawk --file=prog.awk in",
     ]:
         _confirm(cmd)
+
+
+def test_bug60_awk_comparison_still_allow() -> None:
+    # 比较运算符 > / >= 不是 print 输出重定向，不得误伤
+    for cmd in [
+        "awk '$1 > 3' in",
+        "awk '$1 >= 3' in",
+        "awk 'NR > 1' in",
+        "awk '{ if ($1 > 3) print }' in",
+        "awk 'length($0) > 10'",
+        "awk -v x=1 '$1 > x' f",
+        "awk '{print $1}' in",
+        "awk -F: '{print $1}' /etc/passwd",
+    ]:
+        _allow(cmd)
 
 
 def test_bug60_quoted_shell_redirect_chars_still_allow() -> None:

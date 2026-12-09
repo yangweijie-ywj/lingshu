@@ -1531,8 +1531,85 @@ def _is_safe_python(tokens: list[str]) -> bool:
     return False
 
 
+def _awk_word_at(text: str, start: int, word: str) -> bool:
+    """text[start:] 是否以独立词 word 开头（两侧非标识符字符）。"""
+    n = len(word)
+    if start + n > len(text) or text[start : start + n] != word:
+        return False
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return False
+    end = start + n
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        return False
+    return True
+
+
+def _awk_skip_string(text: str, i: int) -> int:
+    """跳过从 i 起的 awk 字符串字面量（单/双引号），返回越过结尾引号后的下标。"""
+    n = len(text)
+    quote = text[i]
+    i += 1
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def _awk_print_stmt_has_redirect(text: str, i: int) -> bool:
+    """从 print/printf 关键字之后扫描到语句结束，是否出现输出重定向 > / >>。
+
+    ``>=`` 视为比较运算符，不算重定向。字符串内的 ``>`` 忽略。
+    """
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in ";}":
+            return False
+        if c in {"'", '"'}:
+            i = _awk_skip_string(text, i)
+            continue
+        if c == ">":
+            if i + 1 < n and text[i + 1] == ">":
+                return True
+            if i + 1 < n and text[i + 1] == "=":
+                i += 2
+                continue
+            return True
+        i += 1
+    return False
+
+
+def _awk_has_print_redirect(text: str) -> bool:
+    """检测 awk 程序中 print/printf 的输出重定向；普通比较 ``$1 > 3`` 不触发。"""
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in {"'", '"'}:
+            i = _awk_skip_string(text, i)
+            continue
+        # 先匹配更长的 printf，避免被 print 前缀吃掉
+        if _awk_word_at(text, i, "printf"):
+            if _awk_print_stmt_has_redirect(text, i + 6):
+                return True
+            i += 6
+            continue
+        if _awk_word_at(text, i, "print"):
+            if _awk_print_stmt_has_redirect(text, i + 5):
+                return True
+            i += 5
+            continue
+        i += 1
+    return False
+
+
 def _is_safe_awk(tokens: list[str]) -> bool:
-    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l、程序内重定向、-f 的需确认。"""
+    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l、print 重定向、-f 的需确认。"""
     joined = " ".join(tokens[1:])
     if re.search(r"\bsystem\s*\(", joined, re.I):
         return False
@@ -1540,8 +1617,8 @@ def _is_safe_awk(tokens: list[str]) -> bool:
         return False
     if "|" in joined:
         return False
-    # 程序文本里的输出重定向（print > "file" / >>）；shell 引号感知后需在 awk 层补回
-    if ">" in joined:
+    # 仅拦 print/printf 的 > / >> 输出重定向，不误伤比较运算符
+    if _awk_has_print_redirect(joined):
         return False
     i = 1
     while i < len(tokens):
