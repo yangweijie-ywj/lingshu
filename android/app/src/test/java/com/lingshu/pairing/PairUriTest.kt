@@ -84,4 +84,66 @@ class PairUriTest {
         }
         assertEquals("缺少 host 或 invite", ex.message)
     }
+
+    @Test
+    fun hostPlusPreserved() {
+        val info = PairUri.parse("lingshu://pair?host=a+b&port=17820&invite=AB12CD")
+        assertEquals("a+b", info.host)
+    }
+
+    @Test
+    fun rejectIllegalUtf8Host() {
+        for (host in listOf("%C3%28", "%FF")) {
+            val ex = assertThrows(IllegalArgumentException::class.java) {
+                PairUri.parse("lingshu://pair?host=$host&port=17820&invite=AB12CD")
+            }
+            assertEquals("缺少 host 或 invite", ex.message)
+        }
+    }
+
+    @Test
+    fun rejectJsonPortBoolAndFloat() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("""{"host":"1.2.3.4","port":true,"invite":"AB12CD"}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("""{"host":"1.2.3.4","port":17820.5,"invite":"AB12CD"}""")
+        }
+    }
+
+    @Test
+    fun rejectPlusAndUnderscorePort() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://pair?host=1.2.3.4&port=+17820&invite=AB12CD")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://pair?host=1.2.3.4&port=1_7820&invite=AB12CD")
+        }
+    }
+
+    @Test
+    fun jsonHostNumberAccepted() {
+        val info = PairUri.parse("""{"host":123,"port":17820,"invite":"AB12CD"}""")
+        assertEquals("123", info.host)
+    }
+
+    @Test
+    fun rejectInvalidJson() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("""{"host":"1.2.3.4",note":"port":"abc","invite":"AB12CD"}""")
+        }
+    }
+
+    @Test
+    fun rejectJsonNegativePort() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("""{"host":"1.2.3.4","port":-5,"invite":"AB12CD"}""")
+        }
+    }
+
+    @Test
+    fun jsonPortWithSpacesAccepted() {
+        val info = PairUri.parse("""{"host":"1.2.3.4","port":" 17820 ","invite":"AB12CD"}""")
+        assertEquals(17820, info.port)
+    }
 }

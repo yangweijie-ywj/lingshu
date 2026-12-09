@@ -181,11 +181,11 @@ class AccountStore:
             except (VerificationError, InvalidHashError):
                 pass
             else:
+                # 正确密码：只解除「该来源+该邮箱」的锁定，保留按邮箱累计失败次数，
+                # 避免正常登录把攻击者的邮箱计数清零后继续暴力猜密。
                 with self._lock:
                     self._failures.pop(lock_key, None)
                     self._locked_until.pop(lock_key, None)
-                    self._email_failures.pop(email, None)
-                    self._email_locked_until.pop(email, None)
                 return User(id=row["id"], email=row["email"])
         # 仅错误密码受锁定；正确密码已在上方放行
         with self._lock:

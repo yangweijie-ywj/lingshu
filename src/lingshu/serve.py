@@ -290,19 +290,22 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 parsed = urlparse(origin)
                 oh = (parsed.hostname or "").lower()
+                scheme = (parsed.scheme or "").lower()
             except Exception:
+                return False, "跨源请求被拒绝"
+            # 仅接受浏览器同源场景下的 http/https；ftp/file/ws 等直接拒绝
+            if scheme not in {"http", "https"}:
                 return False, "跨源请求被拒绝"
             if oh not in _LOCAL_HOSTS and oh != "localhost":
                 return False, "跨源请求被拒绝"
             # Origin 端口必须与本服务一致；无端口时按协议默认端口（http=80 / https=443）
             op = parsed.port
             if op is None:
-                scheme = (parsed.scheme or "").lower()
                 if scheme == "https":
                     op = 443
-                elif scheme == "http":
+                else:
                     op = 80
-            if op is not None and op != self.server.listen_port:
+            if op != self.server.listen_port:
                 return False, "跨源请求被拒绝"
         site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if site and site not in {"same-origin", "none", "same-site"}:
