@@ -49,3 +49,17 @@ def test_redact_does_not_blanket_filename_with_key():
     redacted = redact_tool_output("keyboard.py", output)
     assert "keyboard" in redacted
     assert "已脱敏" not in redacted
+
+
+def test_redact_aws_and_github_pat():
+    text = "AWS_SECRET_ACCESS_KEY=abcdEFGHijklMNOPqrstUVWX1234567890 && github_pat_11AAAA_abcdefghijklmnopqrstuv"
+    redacted = redact_text(text)
+    assert "abcdEFGH" not in redacted
+    assert "github_pat_" not in redacted
+
+
+def test_redact_redis_empty_user():
+    text = "url=redis://:s3cret@localhost:6379/0"
+    redacted = redact_text(text)
+    assert "s3cret" not in redacted
+    assert "redis://:***@" in redacted

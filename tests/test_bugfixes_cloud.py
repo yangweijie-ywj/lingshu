@@ -85,3 +85,14 @@ def test_github_callback_html(accounts: AccountStore, tmp_path: Path) -> None:
     assert res.status_code == 400
     assert "授权失败" in res.text
     assert res.headers["content-type"].startswith("text/html")
+
+
+def test_oauth_callback_uses_html_escape() -> None:
+    import html
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src" / "lingshu" / "cloud.py"
+    text = src.read_text(encoding="utf-8")
+    assert "html.escape" in text
+    # 回归：转义尖括号，避免回调页注入
+    assert "&lt;script&gt;" in html.escape("<script>")

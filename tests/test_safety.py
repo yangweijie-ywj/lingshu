@@ -22,6 +22,8 @@ def test_deny_root_rm_variants():
         "rm --recursive --force /",
         "rm --force --recursive /",
         "rm -rf /*",
+        "rm -r -f '/'",
+        'rm -r -f "/"',
     ]:
         result = inspect_shell(cmd)
         assert not result.allowed, cmd
@@ -48,6 +50,11 @@ def test_confirm_equivalent_delete_clear():
         "truncate -s 0 data.bin",
         "git restore --staged file.py",
         "git restore file.py",
+        "dd if=/dev/zero of=out.bin",
+        "cp /dev/null wiped.txt",
+        "echo a | tee target.txt",
+        'node -e "require(\'fs\').rmSync(\'x\')"',
+        "mv notes.txt /tmp/",
     ]
     for cmd in cases:
         result = inspect_shell(cmd)

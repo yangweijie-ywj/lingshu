@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>灵枢 — 电脑端</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -16,6 +17,11 @@
       <div class="top-meta" id="top-meta">连接中…</div>
       <button type="button" class="btn ghost" id="btn-connection">手机遥控</button>
     </header>
+
+    <div id="approval-banner" class="approval-banner" hidden>
+      <span class="text">有待审批</span>
+      <button type="button" class="btn" id="btn-reopen-approval">打开审批</button>
+    </div>
 
     <main class="layout">
       <aside class="col left">
@@ -42,6 +48,7 @@
             <h2 id="thread-title">选择或新建会话</h2>
             <span class="badge" id="thread-status"></span>
           </div>
+          <div id="truncate-banner" class="truncate-banner" hidden></div>
           <div id="chat-log" class="chat-log"></div>
           <form id="chat-form" class="chat-form">
             <textarea id="chat-input" rows="3" placeholder="描述任务，例如：修复测试失败并提交说明…" disabled></textarea>

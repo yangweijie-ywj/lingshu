@@ -26,4 +26,39 @@ class PairUriTest {
             PairUri.parse("https://example.com")
         }
     }
+
+    @Test
+    fun rejectInvalidPortText() {
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://pair?host=1.2.3.4&port=abc&invite=AB12CD")
+        }
+        assertEquals("端口无效", ex.message)
+    }
+
+    @Test
+    fun rejectOutOfRangePort() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://pair?host=1.2.3.4&port=70000&invite=AB12CD")
+        }
+    }
+
+    @Test
+    fun stripFragmentFromInvite() {
+        val info = PairUri.parse("lingshu://pair?host=1.2.3.4&port=17820&invite=AB12CD#frag")
+        assertEquals("AB12CD", info.invite)
+    }
+
+    @Test
+    fun ignoreBadPercentEncodingParam() {
+        val info = PairUri.parse("lingshu://pair?host=1.2.3.4&port=17820&invite=AB12CD&x=%zz")
+        assertEquals("AB12CD", info.invite)
+        assertEquals(17820, info.port)
+    }
+
+    @Test
+    fun rejectWrongPath() {
+        assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://other?host=1.2.3.4&port=17820&invite=AB12CD")
+        }
+    }
 }

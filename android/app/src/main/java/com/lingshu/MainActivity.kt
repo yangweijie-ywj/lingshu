@@ -1,6 +1,7 @@
 package com.lingshu
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -38,21 +39,34 @@ import com.lingshu.repository.LingshuRepository
 import com.lingshu.viewmodel.*
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val pendingPairUri = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val initialPairUri = intent?.dataString
+        pendingPairUri.value = intent?.dataString
         setContent {
             LingshuTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    LingshuApp(initialPairUri = initialPairUri)
+                    val pairUri by pendingPairUri.collectAsState()
+                    LingshuApp(
+                        pendingPairUri = pairUri,
+                        onPairUriConsumed = { pendingPairUri.value = null }
+                    )
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingPairUri.value = intent.dataString
     }
 }
 
@@ -66,13 +80,62 @@ fun LingshuTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LingshuApp(initialPairUri: String? = null) {
+fun LingshuApp(
+    pendingPairUri: String? = null,
+    onPairUriConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val prefsManager = remember { PreferencesManager(context) }
     val navController = rememberNavController()
-    
+    var activePairUri by remember { mutableStateOf<String?>(null) }
+    var confirmSwitch by remember { mutableStateOf<String?>(null) }
+
     val startDestination = if (prefsManager.isPaired) "sessions" else "pairing"
-    
+
+    LaunchedEffect(pendingPairUri) {
+        val uri = pendingPairUri
+        if (uri.isNullOrBlank()) return@LaunchedEffect
+        if (prefsManager.isPaired) {
+            confirmSwitch = uri
+        } else {
+            activePairUri = uri
+            navController.navigate("pairing") {
+                launchSingleTop = true
+            }
+            onPairUriConsumed()
+        }
+    }
+
+    if (confirmSwitch != null) {
+        AlertDialog(
+            onDismissRequest = {
+                confirmSwitch = null
+                onPairUriConsumed()
+            },
+            title = { Text("切换到新的电脑？") },
+            text = { Text("将清除当前配对并使用新的连接信息。") },
+            confirmButton = {
+                Button(onClick = {
+                    val uri = confirmSwitch
+                    prefsManager.clearPairing()
+                    confirmSwitch = null
+                    activePairUri = uri
+                    onPairUriConsumed()
+                    navController.navigate("pairing") {
+                        popUpTo(0) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }) { Text("切换") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    confirmSwitch = null
+                    onPairUriConsumed()
+                }) { Text("取消") }
+            }
+        )
+    }
+
     NavHost(
         navController = navController,
         startDestination = startDestination
@@ -80,8 +143,9 @@ fun LingshuApp(initialPairUri: String? = null) {
         composable("pairing") {
             PairingScreen(
                 prefsManager = prefsManager,
-                initialPairUri = initialPairUri,
-                onPaired = { 
+                initialPairUri = activePairUri,
+                onPaired = {
+                    activePairUri = null
                     navController.navigate("sessions") {
                         popUpTo("pairing") { inclusive = true }
                     }
@@ -632,6 +696,7 @@ fun SessionDetailScreen(
     val events by viewModel.events.collectAsState()
     val pendingApprovals by viewModel.pendingApprovals.collectAsState()
     val sendError by viewModel.sendError.collectAsState()
+    val truncatedNotice by viewModel.truncatedNotice.collectAsState()
     
     var messageText by remember { mutableStateOf("") }
     var pendingClear by remember { mutableStateOf<String?>(null) }
@@ -741,6 +806,16 @@ fun SessionDetailScreen(
                         .padding(padding)
                         .padding(horizontal = 16.dp)
                 ) {
+                    if (!truncatedNotice.isNullOrBlank()) {
+                        item {
+                            Text(
+                                text = truncatedNotice ?: "",
+                                color = MaterialTheme.colorScheme.tertiary,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        }
+                    }
                     items(events) { event ->
                         EventItem(event)
                     }

@@ -117,8 +117,8 @@ class LingshuRepository {
         }
     }
     
-    // 长轮询事件流：非 2xx 退避，404 给出可读提示
-    fun observeEvents(threadId: String): Flow<List<ThreadEvent>> = flow {
+    // 长轮询事件流：非 2xx 退避，404 给出可读提示；透传 truncated 标记
+    fun observeEvents(threadId: String): Flow<EventsPacket> = flow {
         var lastEventId = 0
         var backoffMs = 1000L
         while (true) {
@@ -126,10 +126,19 @@ class LingshuRepository {
                 val response = api().getEvents(threadId, lastEventId)
                 if (response.isSuccessful && response.body() != null) {
                     backoffMs = 1000L
-                    val events = response.body()!!.events
-                    if (events.isNotEmpty()) {
-                        emit(events)
-                        lastEventId = events.maxOf { it.id }
+                    val body = response.body()!!
+                    val events = body.events
+                    if (events.isNotEmpty() || body.truncated) {
+                        emit(
+                            EventsPacket(
+                                events = events,
+                                truncated = body.truncated,
+                                truncatedBeforeId = body.truncatedBeforeId
+                            )
+                        )
+                        if (events.isNotEmpty()) {
+                            lastEventId = events.maxOf { it.id }
+                        }
                     }
                 } else {
                     val code = response.code()
@@ -179,5 +188,11 @@ class LingshuRepository {
         }
     }
 }
+
+data class EventsPacket(
+    val events: List<ThreadEvent>,
+    val truncated: Boolean = false,
+    val truncatedBeforeId: Int = 0
+)
 
 class SessionGoneException(message: String) : Exception(message)

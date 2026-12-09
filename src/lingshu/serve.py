@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import secrets
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,8 @@ from lingshu.hub import LingshuHub, PairLockedError, local_ipv4
 
 _MAX_BODY = 1_000_000
 _DESKTOP_UI_ROOT = Path(__file__).resolve().parent / "desktop_ui"
+_UI_COOKIE = "lingshu_ui"
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
 class BodyTooLarge(Exception):
@@ -26,6 +30,9 @@ class LingshuHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.hub = hub
         self.listen_port = addr[1]
+        self.listen_host = addr[0]
+        # 桌面 UI 会话门禁：只有拿到 /app/ 下发的 cookie 才能 bootstrap
+        self.ui_session = secrets.token_urlsafe(24)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -35,7 +42,8 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def do_OPTIONS(self) -> None:
-        self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"})
+        # 同伴协议不依赖浏览器 CORS；不返回 Access-Control-Allow-Origin: *
+        self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS"}, cors=False)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -46,6 +54,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/":
             self._redirect("/app/")
+            return
+        if path == "/favicon.ico":
+            self._send(204, b"", cors=False)
             return
         if path == "/app" and not raw_path.endswith("/"):
             self._redirect("/app/")
@@ -72,10 +83,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(405, {"error": "请用 POST"}, auth=False)
             return
         if path == "/v1/desktop/bootstrap":
-            if not self._is_localhost():
-                self._json(403, {"error": "仅本机可获取桌面口令"}, auth=False)
+            ok, err = self._desktop_bootstrap_allowed()
+            if not ok:
+                self._json(403, {"error": err}, auth=False, cors=False)
                 return
-            self._json(200, hub.desktop_bootstrap(), auth=False)
+            self._json(200, hub.desktop_bootstrap(), auth=False, cors=False)
             return
 
         if not self._authorized():
@@ -87,7 +99,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, payload)
             return
         if path == "/v1/connection":
-            self._json(200, hub.connection_info(port=self.server.listen_port))
+            self._json(
+                200,
+                hub.connection_info(
+                    port=self.server.listen_port,
+                    bind_host=self.server.listen_host,
+                ),
+            )
             return
         if path == "/v1/threads":
             self._json(200, {"threads": hub.list_threads()})
@@ -170,7 +188,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        if not self._authorized():
+        token = self._extract_token()
+        if not token or not self.server.hub.check_token(token):
+            self._json(401, {"error": "配对口令无效"}, auth=False)
             return
         try:
             body = self._read_json()
@@ -184,15 +204,18 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(model, str):
                         self._json(400, {"error": "model 必须是字符串"})
                         return
-                    if model.strip():
-                        self.server.hub.set_model(model)
+                    # 空字符串也拒绝（不再静默忽略）
+                    self.server.hub.set_model(model)
                 if "workdir" in body:
                     workdir = body.get("workdir")
                     if not isinstance(workdir, str):
                         self._json(400, {"error": "workdir 必须是字符串"})
                         return
-                    if workdir.strip():
-                        self.server.hub.set_workdir(workdir)
+                    if not workdir.strip():
+                        self._json(400, {"error": "workdir 不能为空"})
+                        return
+                    from_desktop = self.server.hub.is_desktop_token(token)
+                    self.server.hub.set_workdir(workdir, from_desktop=from_desktop)
                 self._json(200, self.server.hub.status())
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
@@ -202,35 +225,97 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_desktop(self, request_path: str) -> None:
         rel = request_path[len("/app") :].lstrip("/") or "index.html"
         if ".." in rel or rel.startswith("/"):
-            self._json(404, {"error": "文件不存在"}, auth=False)
+            self._json(404, {"error": "文件不存在"}, auth=False, cors=False)
             return
         target = (_DESKTOP_UI_ROOT / rel).resolve()
         root = _DESKTOP_UI_ROOT.resolve()
         if not str(target).startswith(str(root)) or not target.is_file():
-            self._json(404, {"error": "文件不存在"}, auth=False)
+            self._json(404, {"error": "文件不存在"}, auth=False, cors=False)
             return
         mime, _ = mimetypes.guess_type(str(target))
         data = target.read_bytes()
+        # 下发 UI 会话 cookie，供 bootstrap 校验（SameSite=Strict 防跨站带上）
+        cookie = (
+            f"{_UI_COOKIE}={self.server.ui_session}; Path=/; HttpOnly; SameSite=Strict"
+        )
         self._send(
             200,
             data,
             extra={
                 "Content-Type": mime or "application/octet-stream",
                 "Cache-Control": "no-cache",
+                "Set-Cookie": cookie,
             },
+            cors=False,
         )
 
     def _is_localhost(self) -> bool:
         host = (self.client_address[0] or "").lower()
         return host in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 
-    def _authorized(self) -> bool:
+    def _host_is_local(self) -> bool:
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if not raw:
+            return False
+        # 去掉端口
+        if raw.startswith("["):
+            # [::1]:port
+            end = raw.find("]")
+            host = raw[: end + 1] if end >= 0 else raw
+        else:
+            host = raw.split(":", 1)[0]
+        return host in _LOCAL_HOSTS
+
+    def _cookie_value(self, name: str) -> str:
+        raw = self.headers.get("Cookie") or ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return ""
+        morsel = jar.get(name)
+        return morsel.value if morsel else ""
+
+    def _desktop_bootstrap_allowed(self) -> tuple[bool, str]:
+        """仅桌面界面自身可取口令：本机 + 合法 Host + UI cookie + 非跨站。"""
+        if not self._is_localhost():
+            return False, "仅本机可获取桌面口令"
+        if not self._host_is_local():
+            return False, "Host 无效"
+        cookie = self._cookie_value(_UI_COOKIE)
+        if not cookie or not secrets.compare_digest(cookie, self.server.ui_session):
+            return False, "缺少桌面界面凭证，请从 /app/ 打开"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                parsed = urlparse(origin)
+                oh = (parsed.hostname or "").lower()
+            except Exception:
+                return False, "跨源请求被拒绝"
+            if oh not in _LOCAL_HOSTS and oh != "localhost":
+                return False, "跨源请求被拒绝"
+            # Origin 端口必须与本服务一致（同机不同端口视为跨源）
+            op = parsed.port
+            if op is not None and op != self.server.listen_port:
+                return False, "跨源请求被拒绝"
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site not in {"same-origin", "none", "same-site"}:
+            # same-site 仍可能跨端口；上面 Origin 已拦不同端口
+            if site == "cross-site":
+                return False, "跨源请求被拒绝"
+        return True, ""
+
+    def _extract_token(self) -> str:
         header = self.headers.get("Authorization") or ""
         token = ""
         if header.lower().startswith("bearer "):
             token = header[7:].strip()
         if not token:
             token = self.headers.get("X-Lingshu-Token") or ""
+        return token
+
+    def _authorized(self) -> bool:
+        token = self._extract_token()
         if self.server.hub.check_token(token):
             return True
         self._json(401, {"error": "配对口令无效"}, auth=False)
@@ -252,28 +337,51 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _json(self, code: int, payload: dict[str, Any], *, auth: bool = True) -> None:
+    def _json(
+        self,
+        code: int,
+        payload: dict[str, Any],
+        *,
+        auth: bool = True,
+        cors: bool = False,
+    ) -> None:
         blob = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         extra = {"Content-Type": "application/json; charset=utf-8"}
         if not auth:
             extra["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Lingshu-Token"
-        self._send(code, blob, extra=extra)
+        self._send(code, blob, extra=extra, cors=cors)
 
     def _redirect(self, location: str) -> None:
-        self.send_response(302)
-        self.send_header("Location", location)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        try:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
-    def _send(self, code: int, body: bytes, extra: dict[str, str] | None = None) -> None:
-        self.send_response(code)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        for key, value in (extra or {}).items():
-            self.send_header(key, value)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+    def _send(
+        self,
+        code: int,
+        body: bytes,
+        extra: dict[str, str] | None = None,
+        *,
+        cors: bool = False,
+    ) -> None:
+        try:
+            self.send_response(code)
+            # 默认不返回 *；仅显式 cors=True 时开放（当前同伴协议不需要）
+            if cors:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 长轮询客户端断开时避免堆栈噪音
+            return
 
 
 def create_server(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) -> LingshuHTTPServer:

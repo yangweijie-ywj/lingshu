@@ -25,6 +25,16 @@ def test_parse_rejects_unknown() -> None:
         parse_pair_uri("https://example.com")
 
 
+def test_parse_rejects_non_numeric_port() -> None:
+    with pytest.raises(ValueError, match="端口无效"):
+        parse_pair_uri("lingshu://pair?host=10.0.0.1&port=abc&invite=AB12CD")
+
+
+def test_parse_strips_fragment() -> None:
+    parsed = parse_pair_uri("lingshu://pair?host=10.0.0.1&port=17820&invite=AB12CD#FRAG")
+    assert parsed["invite"] == "AB12CD"
+
+
 def test_connection_payload_fields() -> None:
     payload = connection_payload(
         host="10.0.0.2",

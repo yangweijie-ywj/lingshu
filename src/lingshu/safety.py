@@ -5,19 +5,27 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+# 去掉引号后的路径，便于识别 rm '/'、rm "/"
+_STRIP_QUOTES = re.compile(r"""['"]""")
+
 _DENY = [
-    # rm -rf / 及短选项组合
-    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\*|$)", re.I),
-    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|\*|$)", re.I),
-    re.compile(r"rm\s+-rf\s+/", re.I),
+    # rm -rf / 及短选项组合（含引号包裹的 /、~、$HOME）
+    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\*|$|~|\$HOME|\$\{HOME\})", re.I),
+    re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|\*|$|~|\$HOME|\$\{HOME\})", re.I),
+    re.compile(r"rm\s+-rf\s+(/|\*|$|~|\$HOME|\$\{HOME\})", re.I),
     re.compile(r"rm\s+-rf\s+/\*", re.I),
     # 拆开写法和长选项：rm -r -f /、rm --recursive --force /
-    re.compile(r"rm\s+(-[rf]+\s+)+(/|\*|/\*)", re.I),
+    re.compile(r"rm\s+(-[rf]+\s+)+(/|\*|/\*|~|\$HOME|\$\{HOME\})", re.I),
     re.compile(
-        r"rm\s+(?:(?:-[rf]+|--recursive|--force|--no-preserve-root)\s+)+(/|\*|/\*)",
+        r"rm\s+(?:(?:-[rf]+|--recursive|--force|--no-preserve-root)\s+)+(/|\*|/\*|~|\$HOME|\$\{HOME\})",
         re.I,
     ),
     re.compile(r"rm\s+--no-preserve-root", re.I),
+    # 递归删除根或家目录的其它写法
+    re.compile(
+        r"rm\s+(?:(?:-\w+|--[\w-]+)\s+)*(?:/|~|\$HOME|\$\{HOME\})(?:\s|$)",
+        re.I,
+    ),
     re.compile(r"mkfs(\.\w+)?\b", re.I),
     re.compile(r"\bformat\s+[a-z]:", re.I),
     re.compile(r"\bdd\s+.*\bof\s*=\s*/dev/", re.I),
@@ -52,6 +60,17 @@ _CONFIRM = [
     # python shutil.rmtree（含 -c 一行脚本）
     re.compile(r"\b(python3?|py)\b.*\bshutil\.rmtree\b", re.I),
     re.compile(r"\brmtree\s*\(", re.I),
+    # node 删除：fs.rmSync / require('fs').rmSync / unlinkSync
+    re.compile(r"\bnode\b.+\b(rmSync|unlinkSync)\b", re.I),
+    re.compile(r"\bfs\.(rmSync|rm|unlinkSync|unlink)\s*\(", re.I),
+    re.compile(r"\)\.(rmSync|unlinkSync)\s*\(", re.I),
+    # dd 写文件（非 /dev/ 的 of= 在 deny 之外仍需确认）
+    re.compile(r"\bdd\b.+\bof\s*=", re.I),
+    # 用空设备/tee 覆盖文件
+    re.compile(r"\bcp\b.+/dev/null\b", re.I),
+    re.compile(r"\btee\b", re.I),
+    # 移动/覆盖可能离开工作区
+    re.compile(r"\bmv\b", re.I),
     # shell 重定向写/清空文件：cmd > file（排除 >> 追加、2>&1、>/dev/null）
     re.compile(r"(^|[\s;|&])>\s*(?!>|/dev/null\b|&)[^\s|&;]+", re.I),
     re.compile(r"\btruncate\s+(-s|--size)\s*0\b", re.I),
@@ -82,7 +101,9 @@ class ShellDecision:
 
 
 def normalize_command(command: str) -> str:
-    return " ".join(command.strip().split())
+    # 折叠空白，并去掉路径两侧的引号，使 rm '/' 与 rm / 同等识别
+    collapsed = " ".join(command.strip().split())
+    return _STRIP_QUOTES.sub("", collapsed)
 
 
 def inspect_shell(command: str) -> ShellDecision:

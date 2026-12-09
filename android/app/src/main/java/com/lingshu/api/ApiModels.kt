@@ -75,7 +75,9 @@ data class ThreadDetail(
     @SerializedName("created_at") val createdAt: Double,
     @SerializedName("event_count") val eventCount: Int,
     val events: List<ThreadEvent>,
-    val approvals: List<ApprovalInfo>
+    val approvals: List<ApprovalInfo>,
+    val truncated: Boolean = false,
+    @SerializedName("truncated_before_id") val truncatedBeforeId: Int = 0
 )
 
 // 审批信息

@@ -62,11 +62,16 @@ def parse_pair_uri(raw: str) -> dict[str, Any]:
     target = path or netloc
     if target != PAIR_PATH:
         raise ValueError("不是灵枢配对二维码")
-    qs = parse_qs(parsed.query)
+    # urlparse 已去掉 fragment；再保险去掉 query 内残留的 # 段
+    query = parsed.query.split("#", 1)[0]
+    qs = parse_qs(query, keep_blank_values=True)
     host = (qs.get("host") or [""])[0].strip()
     invite = (qs.get("invite") or qs.get("code") or [""])[0].strip().upper()
+    # fragment 不应并入 invite（部分客户端会把 #frag 拼进末段）
+    invite = invite.split("#", 1)[0].strip().upper()
+    raw_port = (qs.get("port") or ["17820"])[0]
     try:
-        port = int((qs.get("port") or ["17820"])[0])
+        port = int(raw_port)
     except ValueError as exc:
         raise ValueError("端口无效") from exc
     if not host or not invite:

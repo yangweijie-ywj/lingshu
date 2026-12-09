@@ -46,7 +46,8 @@ object PairUri {
             throw IllegalArgumentException("不是灵枢配对二维码")
         }
         val authorityAndPath = withoutScheme.substring(0, qIndex)
-        val query = withoutScheme.substring(qIndex + 1)
+        // 去掉 fragment，避免 invite 带上 #frag
+        val query = withoutScheme.substring(qIndex + 1).substringBefore('#')
         val target = authorityAndPath.trim('/')
         if (target != PATH) {
             throw IllegalArgumentException("不是灵枢配对二维码")
@@ -54,7 +55,13 @@ object PairUri {
         val params = parseQuery(query)
         val host = params["host"]?.trim().orEmpty()
         val invite = (params["invite"] ?: params["code"]).orEmpty().trim().uppercase()
-        val port = params["port"]?.toIntOrNull() ?: 17820
+            .substringBefore('#')
+        val portRaw = params["port"]
+        val port = when {
+            portRaw.isNullOrBlank() -> 17820
+            else -> portRaw.toIntOrNull()
+                ?: throw IllegalArgumentException("端口无效")
+        }
         return validate(host, port, invite)
     }
 
@@ -66,10 +73,22 @@ object PairUri {
             val eq = part.indexOf('=')
             val key = if (eq >= 0) part.substring(0, eq) else part
             val value = if (eq >= 0) part.substring(eq + 1) else ""
-            out[URLDecoder.decode(key, Charsets.UTF_8.name())] =
-                URLDecoder.decode(value, Charsets.UTF_8.name())
+            try {
+                out[decodeComponent(key)] = decodeComponent(value)
+            } catch (e: IllegalArgumentException) {
+                // 非法百分号编码：跳过该参数（与 Python parse_qs 忽略坏值对齐）
+                continue
+            }
         }
         return out
+    }
+
+    private fun decodeComponent(value: String): String {
+        return try {
+            URLDecoder.decode(value, Charsets.UTF_8.name())
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("配对内容编码无效")
+        }
     }
 
     private fun validate(host: String, port: Int, invite: String): PairInfo {

@@ -36,6 +36,9 @@ def hub_server(tmp_path: Path):
 def test_desktop_bootstrap_localhost_only(hub_server) -> None:
     hub, base, _port = hub_server
     with httpx.Client(timeout=5.0) as client:
+        # 必须先打开桌面界面拿到 UI cookie
+        page = client.get(f"{base}/app/")
+        assert page.status_code == 200
         res = client.get(f"{base}/v1/desktop/bootstrap")
         assert res.status_code == 200
         data = res.json()
