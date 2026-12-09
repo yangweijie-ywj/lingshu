@@ -136,7 +136,37 @@ class LingshuHub:
             "thread_count": len(self.threads),
             "device_count": len(self.pairing.devices),
             "host": local_ipv4(),
+            "invite": self.invite,
+            "phone_control_enabled": True,
         }
+
+    def connection_info(self, *, port: int) -> dict[str, Any]:
+        from lingshu.connection import connection_payload
+
+        host = local_ipv4()
+        return connection_payload(
+            host=host,
+            port=port,
+            invite=self.invite,
+            workdir=str(self.settings.workdir),
+            model="mock" if self.mock else self.settings.model,
+            device_count=len(self.pairing.devices),
+            phone_enabled=True,
+        )
+
+    def set_workdir(self, workdir: str) -> dict[str, Any]:
+        from pathlib import Path
+
+        path = Path(workdir).expanduser().resolve()
+        if not path.is_dir():
+            raise ValueError(f"工作目录不存在：{path}")
+        self.settings.workdir = path
+        # 已有会话里的 Agent 绑定旧目录；清空以便下次用新目录重建
+        with self._lock:
+            for state in self.threads.values():
+                with state.lock:
+                    state.agent = None
+        return self.status()
 
     def list_threads(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -195,7 +225,22 @@ class LingshuHub:
         if not model:
             raise ValueError("model 不能为空")
         self.settings.model = model
+        with self._lock:
+            for state in self.threads.values():
+                with state.lock:
+                    state.agent = None
         return self.status()
+
+    def desktop_bootstrap(self) -> dict[str, Any]:
+        token = self.pairing.ensure_desktop_token()
+        self.pairing._save()
+        return {
+            "brand": "灵枢",
+            "token": token,
+            "mode": "desktop",
+            "workdir": str(self.settings.workdir),
+            "model": "mock" if self.mock else self.settings.model,
+        }
 
     def post_message(self, tid: str, text: str) -> dict[str, Any]:
         text = (text or "").strip()

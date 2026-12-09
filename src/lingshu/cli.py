@@ -22,7 +22,7 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=False,
     pretty_exceptions_show_locals=False,
-    help="灵枢 — 中文优先的终端 AI 编程助手。子命令：repl / serve / phone-link / cloud（用 `lingshu serve --help` 查看选项）",
+    help="灵枢 — 中文优先的终端 AI 编程助手。子命令：desktop / serve / phone-link / cloud / repl",
 )
 
 commands = typer.Typer(
@@ -32,7 +32,7 @@ commands = typer.Typer(
     help="灵枢子命令",
 )
 
-COMMAND_NAMES = {"repl", "serve", "phone-link", "cloud"}
+COMMAND_NAMES = {"repl", "serve", "desktop", "phone-link", "cloud"}
 
 
 def main() -> None:
@@ -55,7 +55,7 @@ def entry(
     save_session: bool = typer.Option(False, "--save-session", help="将会话写入 .lingshu/sessions/"),
     version: bool = typer.Option(False, "--version", help="显示版本并退出"),
 ) -> None:
-    """灵枢 — 中文优先的终端 AI 编程助手。子命令：repl / serve / phone-link / cloud（用 `lingshu serve --help` 查看选项）。"""
+    """灵枢 — 中文优先的终端 AI 编程助手。子命令：desktop / serve / phone-link / cloud / repl。"""
     if version:
         typer.echo(f"{__brand__} {__version__}")
         raise typer.Exit(0)
@@ -218,6 +218,24 @@ def serve_cmd(
     settings = load_settings(workdir=workdir, model=model)
     hub = LingshuHub(settings, mock=mock)
     serve_forever(hub, host=host, port=port)
+
+
+@commands.command("desktop")
+def desktop_cmd(
+    workdir: Optional[Path] = typer.Option(None, "--workdir", "-w", help="项目工作目录"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="模型名"),
+    host: str = typer.Option("0.0.0.0", "--host", help="监听地址"),
+    port: int = typer.Option(17820, "--port", "-p", help="端口，默认 17820"),
+    mock: bool = typer.Option(False, "--mock", help="使用脚本模型，方便没有密钥时联调"),
+    no_open: bool = typer.Option(False, "--no-open", help="只启动服务，不自动打开窗口"),
+) -> None:
+    """启动 Windows 电脑端图形界面（本地 Web UI + 同伴服务，可与手机共用会话）。"""
+    from lingshu.desktop import run_desktop
+    from lingshu.hub import LingshuHub
+
+    settings = load_settings(workdir=workdir, model=model)
+    hub = LingshuHub(settings, mock=mock)
+    run_desktop(hub, host=host, port=port, open_ui=not no_open)
 
 
 @commands.command("cloud")

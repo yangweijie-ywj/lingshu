@@ -1,15 +1,18 @@
-"""局域网网关：安卓 App 配对电脑上的灵枢 Agent。"""
+"""局域网网关：安卓 App / 桌面 Web UI 配对电脑上的灵枢 Agent。"""
 
 from __future__ import annotations
 
 import json
+import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from lingshu.hub import LingshuHub, PairLockedError, local_ipv4
 
 _MAX_BODY = 1_000_000
+_DESKTOP_UI_ROOT = Path(__file__).resolve().parent / "desktop_ui"
 
 
 class BodyTooLarge(Exception):
@@ -22,6 +25,7 @@ class LingshuHTTPServer(ThreadingHTTPServer):
     def __init__(self, addr: tuple[str, int], hub: LingshuHub) -> None:
         super().__init__(addr, Handler)
         self.hub = hub
+        self.listen_port = addr[1]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -35,11 +39,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        raw_path = parsed.path or "/"
+        path = raw_path.rstrip("/") or "/"
         qs = parse_qs(parsed.query)
         hub = self.server.hub
 
-        if path in {"/", "/v1/hello"}:
+        if path == "/":
+            self._redirect("/app/")
+            return
+        if path == "/app" and not raw_path.endswith("/"):
+            self._redirect("/app/")
+            return
+        if path == "/app" or path.startswith("/app/"):
+            self._serve_desktop(raw_path)
+            return
+
+        if path in {"/v1/hello"}:
             self._json(
                 200,
                 {
@@ -47,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
                     "product": "lingshu",
                     "mode": "companion",
                     "pair": "/v1/pair",
-                    "hint": "用电脑上打印的 6 位邀请码配对；每台手机会拿到独立口令",
+                    "desktop": "/app/",
+                    "hint": "用电脑上打印的 6 位邀请码配对；每台手机会拿到独立口令。桌面界面见 /app/",
                 },
                 auth=False,
             )
@@ -55,12 +71,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/pair":
             self._json(405, {"error": "请用 POST"}, auth=False)
             return
+        if path == "/v1/desktop/bootstrap":
+            if not self._is_localhost():
+                self._json(403, {"error": "仅本机可获取桌面口令"}, auth=False)
+                return
+            self._json(200, hub.desktop_bootstrap(), auth=False)
+            return
 
         if not self._authorized():
             return
 
         if path == "/v1/status":
-            self._json(200, hub.status())
+            payload = hub.status()
+            payload["port"] = self.server.listen_port
+            self._json(200, payload)
+            return
+        if path == "/v1/connection":
+            self._json(200, hub.connection_info(port=self.server.listen_port))
             return
         if path == "/v1/threads":
             self._json(200, {"threads": hub.list_threads()})
@@ -139,13 +166,41 @@ class Handler(BaseHTTPRequestHandler):
             self._json(413, {"error": "请求体过大"})
             return
         if path == "/v1/settings":
-            model = str(body.get("model") or "")
             try:
-                self._json(200, self.server.hub.set_model(model))
+                if "model" in body and str(body.get("model") or "").strip():
+                    self.server.hub.set_model(str(body.get("model") or ""))
+                if "workdir" in body and str(body.get("workdir") or "").strip():
+                    self.server.hub.set_workdir(str(body.get("workdir") or ""))
+                self._json(200, self.server.hub.status())
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             return
         self._json(404, {"error": "未知接口"})
+
+    def _serve_desktop(self, request_path: str) -> None:
+        rel = request_path[len("/app") :].lstrip("/") or "index.html"
+        if ".." in rel or rel.startswith("/"):
+            self._json(404, {"error": "文件不存在"}, auth=False)
+            return
+        target = (_DESKTOP_UI_ROOT / rel).resolve()
+        root = _DESKTOP_UI_ROOT.resolve()
+        if not str(target).startswith(str(root)) or not target.is_file():
+            self._json(404, {"error": "文件不存在"}, auth=False)
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        data = target.read_bytes()
+        self._send(
+            200,
+            data,
+            extra={
+                "Content-Type": mime or "application/octet-stream",
+                "Cache-Control": "no-cache",
+            },
+        )
+
+    def _is_localhost(self) -> bool:
+        host = (self.client_address[0] or "").lower()
+        return host in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization") or ""
@@ -182,6 +237,12 @@ class Handler(BaseHTTPRequestHandler):
             extra["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Lingshu-Token"
         self._send(code, blob, extra=extra)
 
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send(self, code: int, body: bytes, extra: dict[str, str] | None = None) -> None:
         self.send_response(code)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -193,8 +254,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def create_server(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) -> LingshuHTTPServer:
+    return LingshuHTTPServer((host, port), hub)
+
+
 def serve_forever(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) -> None:
-    httpd = LingshuHTTPServer((host, port), hub)
+    httpd = create_server(hub, host=host, port=port)
     display = local_ipv4() if host in {"0.0.0.0", "::"} else host
     print("灵枢同伴服务已启动（免注册：邀请码配对，每台手机独立口令）")
     print(f"  电脑地址    {display}:{port}")
@@ -202,8 +267,9 @@ def serve_forever(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) 
     print(f"  已配对手机  {len(hub.pairing.devices)} 台")
     print(f"  工作目录    {hub.settings.workdir}")
     print(f"  模型        {'mock' if hub.mock else hub.settings.model}")
+    print(f"  桌面界面    http://127.0.0.1:{port}/app/")
     print("办公室网往往隔离设备。插着 USB 时另开一个窗口运行：  lingshu phone-link")
-    print("App 里填 127.0.0.1 / 17820 / 邀请码。多人使用：把邀请码给对方，各自配对即可。")
+    print("App 里扫码或填 127.0.0.1 / 17820 / 邀请码。多人使用：把邀请码给对方，各自配对即可。")
     print("按 Ctrl+C 停止。")
     try:
         httpd.serve_forever()
