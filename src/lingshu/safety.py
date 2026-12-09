@@ -133,13 +133,12 @@ _SAFE_BINARIES = {
 }
 
 # env 会吃掉选项 / NAME=VALUE 后执行真实命令，必须剥开再检查
+# 注意：-S / --split-string 单独处理（字符串本身就是待执行命令行）
 _ENV_OPT_WITH_ARG = {
     "-u",
     "--unset",
     "-C",
     "--chdir",
-    "-S",
-    "--split-string",
 }
 _ENV_OPT_BARE = {
     "-",
@@ -275,18 +274,49 @@ def _command_base(token: str) -> str:
     return base
 
 
+def _split_string_to_tokens(raw: str) -> list[str] | None:
+    """把 env -S / --split-string 的字符串拆成 argv；空串视为无命令。"""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    return _tokens(text)
+
+
 def _unwrap_env(tokens: list[str]) -> list[str] | None:
-    """剥开 env 选项与赋值，返回后续真实命令；仅 env 自身则 []；无法解析返回 None。"""
+    """剥开 env 选项与赋值，返回后续真实命令；仅 env 自身则 []；无法解析返回 None。
+
+    `-S` / `--split-string` 的参数是待执行的命令行，必须拆开后作为真实命令返回
+    （可再经外层递归处理嵌套的 env）。
+    """
     i = 1
     while i < len(tokens):
         t = tokens[i]
+        if t in {"-S", "--split-string"}:
+            if i + 1 >= len(tokens):
+                return None
+            split_tokens = _split_string_to_tokens(tokens[i + 1])
+            if split_tokens is None:
+                return None
+            # 字符串之后若还有参数，一并纳入检查
+            return list(split_tokens) + list(tokens[i + 2 :])
+        if t.startswith("-S") and len(t) > 2:
+            # 粘连写法：-S'rm -rf sub' → shlex 后多为 '-Srm -rf sub'
+            split_tokens = _split_string_to_tokens(t[2:])
+            if split_tokens is None:
+                return None
+            return list(split_tokens) + list(tokens[i + 1 :])
+        if t.startswith("--split-string="):
+            split_tokens = _split_string_to_tokens(t.split("=", 1)[1])
+            if split_tokens is None:
+                return None
+            return list(split_tokens) + list(tokens[i + 1 :])
         if t in _ENV_OPT_BARE:
             i += 1
             continue
         if t in _ENV_OPT_WITH_ARG:
             i += 2
             continue
-        if t.startswith("--unset=") or t.startswith("--chdir=") or t.startswith("--split-string="):
+        if t.startswith("--unset=") or t.startswith("--chdir="):
             i += 1
             continue
         if t.startswith("-"):

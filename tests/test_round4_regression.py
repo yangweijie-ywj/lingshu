@@ -112,18 +112,37 @@ def test_bug42_env_and_awk_wrappers_need_confirm() -> None:
         "env -i rm -rf sub",
         "env /bin/rm -rf sub",
         "ENV rm -rf sub",
+        "env -S 'rm -rf sub'",
+        "env --split-string='rm -rf sub'",
+        "env --split-string 'rm -rf sub'",
+        "env -S 'env rm -rf sub'",
         'awk \'BEGIN{system("rm x")}\'',
         "awk '{print | \"rm x\"}'",
     ]:
         result = inspect_shell(cmd)
         assert result.allowed, cmd
         assert result.needs_confirm, f"expected confirm: {cmd}"
-    # 灾难目标仍拒绝
-    for cmd in ["env rm -rf /", "env rm -rf ~", "ENV rm -rf /"]:
+    # 灾难目标仍拒绝（含 -S 粘连/带空格）
+    for cmd in [
+        "env rm -rf /",
+        "env rm -rf ~",
+        "ENV rm -rf /",
+        "env -S'rm -rf /'",
+        "env -S 'rm -rf /'",
+        "env -S 'rm -rf ~'",
+        "env --split-string='rm -rf /'",
+    ]:
         result = inspect_shell(cmd)
         assert not result.allowed, cmd
     # 正常 env / 简单 awk 仍放行
-    for cmd in ["env", "env FOO=1 ls", "env PATH=/usr/bin ls", "env -u FOO ls", "awk '{print $1}'"]:
+    for cmd in [
+        "env",
+        "env FOO=1 ls",
+        "env PATH=/usr/bin ls",
+        "env -u FOO ls",
+        "env -S 'echo hi'",
+        "awk '{print $1}'",
+    ]:
         result = inspect_shell(cmd)
         assert result.allowed and not result.needs_confirm, cmd
 
