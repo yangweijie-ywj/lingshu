@@ -154,7 +154,8 @@ class LingshuRepository {
             val body = response.errorBody()?.string()
             if (!body.isNullOrBlank()) {
                 try {
-                    val el = JsonParser.parseString(body)
+                    @Suppress("DEPRECATION")
+                    val el = JsonParser().parse(body)
                     if (el.isJsonObject) {
                         val obj = el.asJsonObject
                         when {
