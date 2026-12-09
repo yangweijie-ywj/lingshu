@@ -256,22 +256,68 @@ def _strip_benign_redirects(text: str) -> str:
     return _BENIGN_REDIRECT.sub(" ", text).strip()
 
 
+def _has_unquoted_redirect(text: str) -> bool:
+    """检测引号外的重定向操作符（>>? / >| / <…），尊重反斜杠转义。"""
+    i = 0
+    n = len(text)
+    quote: str | None = None
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            i += 1
+            continue
+        if c == "\\":
+            i += 2 if i + 1 < n else 1
+            continue
+        if c in {'"', "'"}:
+            quote = c
+            i += 1
+            continue
+        if c == ">":
+            return True
+        if c == "<":
+            j = i + 1
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] != "=":
+                return True
+            i += 1
+            continue
+        i += 1
+    return False
+
+
 def _split_shell_segments(text: str) -> list[str]:
     """按 shell 命令分隔符拆段：&&、||、|、;、单个 &、换行（含 \\r\\n）。
 
-    尊重引号：引号内的换行与 & 是字面量。
-    不拆开重定向中的 &：2>&1、&>、>&。
-    未加引号的 # 注释吃到行尾，避免把下一行命令吞进注释。
+    词法尽量贴近 POSIX：
+    - 引号内的换行与 & / ; / | 是字面量；
+    - 引号外的反斜杠让下一字符变字面量；`\\`+换行是续行（删除而非分隔）；
+    - `#` 仅在词首（未被转义）时开始注释；
+    - 不拆开重定向中的 &：2>&1、&>、>&。
     """
     segments: list[str] = []
     buf: list[str] = []
     i = 0
     n = len(text)
     quote: str | None = None
+    in_word = False
 
     def flush() -> None:
+        nonlocal in_word
         seg = "".join(buf).strip()
         buf.clear()
+        in_word = False
         if seg:
             segments.append(seg)
 
@@ -289,16 +335,45 @@ def _split_shell_segments(text: str) -> list[str]:
             i += 1
             continue
 
+        # 引号外反斜杠：下一字符字面量；反斜杠+换行 = 续行
+        if c == "\\":
+            if i + 1 >= n:
+                buf.append(c)
+                in_word = True
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt == "\r":
+                i += 2
+                if i < n and text[i] == "\n":
+                    i += 1
+                continue
+            if nxt == "\n":
+                i += 2
+                continue
+            buf.append(c)
+            buf.append(nxt)
+            in_word = True
+            i += 2
+            continue
+
         if c in {'"', "'"}:
             quote = c
             buf.append(c)
+            in_word = True
             i += 1
             continue
 
-        if c == "#":
-            # 注释到行尾；换行本身仍作为命令分隔由后续迭代处理
+        if c == "#" and not in_word:
+            # 词首注释到行尾；换行本身仍作为命令分隔由后续迭代处理
             while i < n and text[i] not in "\r\n":
                 i += 1
+            continue
+
+        if c in " \t":
+            buf.append(c)
+            in_word = False
+            i += 1
             continue
 
         if c == "\r":
@@ -315,6 +390,7 @@ def _split_shell_segments(text: str) -> list[str]:
             # &> 重定向：保留在当前段
             if i + 1 < n and text[i + 1] == ">":
                 buf.append(c)
+                in_word = True
                 i += 1
                 continue
             # &&
@@ -344,6 +420,7 @@ def _split_shell_segments(text: str) -> list[str]:
         # >& / 2>&1：'>' 后紧跟 '&' 时，把 & 留在段内，避免误拆
         if c == ">":
             buf.append(c)
+            in_word = True
             i += 1
             if i < n and text[i] == "&":
                 buf.append("&")
@@ -351,6 +428,7 @@ def _split_shell_segments(text: str) -> list[str]:
             continue
 
         buf.append(c)
+        in_word = True
         i += 1
 
     flush()
@@ -542,6 +620,17 @@ _CURL_SAFE_SHORT_WITH_ARG = {
 }
 
 
+def _curl_writeout_or_atfile_unsafe(opt: str, arg: str) -> bool:
+    """-w/--write-out 的 %output{文件}、以及 -H/-w 等以 @ 读本地文件 → 不安全。"""
+    if opt in {"-w", "--write-out"}:
+        if "%output{" in arg or arg.startswith("@"):
+            return True
+    if opt in {"-H", "--header", "--proxy-header"}:
+        if arg.startswith("@"):
+            return True
+    return False
+
+
 def _is_safe_curl(tokens: list[str]) -> bool:
     """curl 默认打到 stdout；仅允许明确的只读选项，未知选项需确认。"""
     i = 1
@@ -560,8 +649,12 @@ def _is_safe_curl(tokens: list[str]) -> bool:
                 continue
             if name in _CURL_SAFE_LONG_WITH_ARG:
                 if eq:
+                    if _curl_writeout_or_atfile_unsafe(name, val):
+                        return False
                     i += 1
                 elif i + 1 < len(tokens):
+                    if _curl_writeout_or_atfile_unsafe(name, tokens[i + 1]):
+                        return False
                     i += 2
                 else:
                     return False
@@ -579,14 +672,19 @@ def _is_safe_curl(tokens: list[str]) -> bool:
             if c in _CURL_SAFE_SHORT_WITH_ARG:
                 allowed_val = _CURL_SAFE_SHORT_WITH_ARG[c]
                 rest = opts[j + 1 :]
+                opt_name = f"-{c}"
                 if rest:
                     if allowed_val is not None and rest != allowed_val:
+                        return False
+                    if _curl_writeout_or_atfile_unsafe(opt_name, rest):
                         return False
                     j = len(opts)
                     break
                 if i + 1 >= len(tokens):
                     return False
                 if allowed_val is not None and tokens[i + 1] != allowed_val:
+                    return False
+                if _curl_writeout_or_atfile_unsafe(opt_name, tokens[i + 1]):
                     return False
                 i += 1
                 j = len(opts)
@@ -794,6 +892,9 @@ def _is_safe_httpie(tokens: list[str]) -> bool:
                 return False
             i += 1
             continue
+        # name=@file / file@data.bin：把本地文件作为请求体/字段外传
+        if "@" in t:
+            return False
         i += 1
     return True
 
@@ -823,14 +924,18 @@ def _is_safe_httpx_cli(tokens: list[str]) -> bool:
         if t in {"-o", "--output", "--save-as"} or t.startswith("--output=") or t.startswith("--save-as="):
             return False
         if t.startswith("--"):
-            name, eq, _val = t.partition("=")
+            name, eq, val = t.partition("=")
             if name in safe_long_bare:
                 i += 1
                 continue
             if name in safe_long_with_arg:
                 if eq:
+                    if name == "--data" and val.startswith("@"):
+                        return False
                     i += 1
                 elif i + 1 < len(tokens):
+                    if name == "--data" and tokens[i + 1].startswith("@"):
+                        return False
                     i += 2
                 else:
                     return False
@@ -843,14 +948,150 @@ def _is_safe_httpx_cli(tokens: list[str]) -> bool:
     return True
 
 
+def _gnu_long_uniquely_matches(name: str, targets: set[str], all_options: set[str]) -> bool:
+    """GNU 长选项唯一前缀：name 在 all_options 中是否唯一对应 targets 之一。
+
+    例如 sort 的 ``--o`` / ``--ou`` 唯一对应 ``--output``；``--c`` 同时前缀
+    ``--check`` 与 ``--compress-program`` 时不算唯一（GNU 会报 ambiguous）。
+    """
+    if not name.startswith("--") or name == "--":
+        return False
+    matches = [opt for opt in all_options if opt.startswith(name)]
+    return len(matches) == 1 and matches[0] in targets
+
+
+# sort(1) 长选项全集（用于唯一前缀判定；危险项：写文件 / 外部压缩程序）
+_SORT_LONG_OPTIONS = {
+    "--ignore-leading-blanks",
+    "--dictionary-order",
+    "--ignore-case",
+    "--general-numeric-sort",
+    "--human-numeric-sort",
+    "--ignore-nonprinting",
+    "--month-sort",
+    "--numeric-sort",
+    "--random-sort",
+    "--random-source",
+    "--reverse",
+    "--sort",
+    "--version-sort",
+    "--batch-size",
+    "--check",
+    "--compress-program",
+    "--debug",
+    "--files0-from",
+    "--key",
+    "--merge",
+    "--output",
+    "--stable",
+    "--buffer-size",
+    "--field-separator",
+    "--temporary-directory",
+    "--parallel",
+    "--unique",
+    "--zero-terminated",
+    "--help",
+    "--version",
+}
+_SORT_DANGEROUS_LONG = {"--output", "--compress-program"}
+
+# git grep 长选项（含常见 --no- 形态），用于 --open-files-in-pager 唯一前缀
+_GIT_GREP_LONG_OPTIONS = {
+    "--cached",
+    "--no-cached",
+    "--no-index",
+    "--index",
+    "--untracked",
+    "--no-untracked",
+    "--exclude-standard",
+    "--no-exclude-standard",
+    "--recurse-submodules",
+    "--no-recurse-submodules",
+    "--invert-match",
+    "--no-invert-match",
+    "--ignore-case",
+    "--no-ignore-case",
+    "--word-regexp",
+    "--no-word-regexp",
+    "--text",
+    "--no-text",
+    "--textconv",
+    "--no-textconv",
+    "--recursive",
+    "--no-recursive",
+    "--max-depth",
+    "--extended-regexp",
+    "--no-extended-regexp",
+    "--basic-regexp",
+    "--no-basic-regexp",
+    "--fixed-strings",
+    "--no-fixed-strings",
+    "--perl-regexp",
+    "--no-perl-regexp",
+    "--line-number",
+    "--no-line-number",
+    "--column",
+    "--no-column",
+    "--full-name",
+    "--no-full-name",
+    "--files-with-matches",
+    "--no-files-with-matches",
+    "--name-only",
+    "--no-name-only",
+    "--files-without-match",
+    "--no-files-without-match",
+    "--null",
+    "--no-null",
+    "--only-matching",
+    "--no-only-matching",
+    "--count",
+    "--no-count",
+    "--color",
+    "--no-color",
+    "--break",
+    "--no-break",
+    "--heading",
+    "--no-heading",
+    "--context",
+    "--no-context",
+    "--before-context",
+    "--no-before-context",
+    "--after-context",
+    "--no-after-context",
+    "--threads",
+    "--no-threads",
+    "--show-function",
+    "--no-show-function",
+    "--function-context",
+    "--no-function-context",
+    "--and",
+    "--or",
+    "--not",
+    "--quiet",
+    "--no-quiet",
+    "--all-match",
+    "--no-all-match",
+    "--open-files-in-pager",
+    "--no-open-files-in-pager",
+    "--ext-grep",
+    "--no-ext-grep",
+    "--max-count",
+    "--no-max-count",
+}
+_GIT_GREP_DANGEROUS_LONG = {"--open-files-in-pager"}
+
+
 def _is_safe_sort(tokens: list[str]) -> bool:
     i = 1
     while i < len(tokens):
         t = tokens[i]
-        if t in {"-o", "--output", "--compress-program"}:
+        if t == "-o":
             return False
-        if t.startswith("--output=") or t.startswith("--compress-program="):
-            return False
+        if t.startswith("--"):
+            name = t.partition("=")[0]
+            # 写文件 / 调用外部压缩程序：按 GNU 唯一前缀匹配（含 --o / --ou / --co）
+            if _gnu_long_uniquely_matches(name, _SORT_DANGEROUS_LONG, _SORT_LONG_OPTIONS):
+                return False
         if t.startswith("-") and not t.startswith("--"):
             # 短选项中的 -o（可粘连 -oFILE）
             opts = t[1:]
@@ -860,6 +1101,40 @@ def _is_safe_sort(tokens: list[str]) -> bool:
                     return False
                 j += 1
         i += 1
+    return True
+
+
+def _is_safe_less(tokens: list[str]) -> bool:
+    for t in tokens[1:]:
+        if t in {"-o", "-O", "--log-file"} or t.startswith("--log-file="):
+            return False
+        if t.startswith("-o") or t.startswith("-O"):
+            return False
+    return True
+
+
+def _is_safe_rg(tokens: list[str]) -> bool:
+    for t in tokens[1:]:
+        if t in {"--pre", "--hostname-bin"}:
+            return False
+        if t.startswith("--pre=") or t.startswith("--hostname-bin="):
+            return False
+    return True
+
+
+def _is_safe_file_cmd(tokens: list[str]) -> bool:
+    for t in tokens[1:]:
+        if t in {"-C", "--compile"}:
+            return False
+    return True
+
+
+def _is_safe_tree(tokens: list[str]) -> bool:
+    for t in tokens[1:]:
+        if t in {"-o", "--output"} or t.startswith("--output="):
+            return False
+        if t.startswith("-o") and not t.startswith("--"):
+            return False
     return True
 
 
@@ -906,6 +1181,14 @@ def _is_safe_git_config(tokens: list[str]) -> bool:
         "--edit",
         "-e",
     }
+    write_subcommands = {
+        "edit",
+        "set",
+        "unset",
+        "rename-section",
+        "remove-section",
+        "add",
+    }
     read_flags = {
         "--get",
         "--get-all",
@@ -926,6 +1209,8 @@ def _is_safe_git_config(tokens: list[str]) -> bool:
     if any(a in read_flags or a.split("=", 1)[0] in read_flags for a in args):
         return True
     non_opts = [a for a in args if not a.startswith("-")]
+    if non_opts and non_opts[0].lower() in write_subcommands:
+        return False
     # git config key        → 读取
     # git config key value  → 写入
     return len(non_opts) <= 1
@@ -950,12 +1235,18 @@ def _is_safe_git(tokens: list[str]) -> bool:
         for t in tokens[2:]:
             if t == "--output" or t.startswith("--output="):
                 return False
+            if t in {"--ext-diff", "--textconv"}:
+                return False
     if sub == "grep":
         for t in tokens[2:]:
-            if t in {"-O", "--open-files-in-pager"} or t.startswith("--open-files-in-pager="):
-                return False
-            # -O<pager> 粘连
-            if t.startswith("-O") and t != "-O":
+            if t.startswith("--"):
+                name = t.partition("=")[0]
+                # --open / --op 等唯一前缀 → --open-files-in-pager
+                if _gnu_long_uniquely_matches(name, _GIT_GREP_DANGEROUS_LONG, _GIT_GREP_LONG_OPTIONS):
+                    return False
+                continue
+            # -O / -O<pager> 粘连，或短选项簇中的 O（如 -nO / -nOsh / -inO）
+            if t.startswith("-") and "O" in t[1:]:
                 return False
     return True
 
@@ -964,21 +1255,62 @@ def _is_safe_python(tokens: list[str]) -> bool:
     """允许 python script.py / python -m pytest；不允许 python -c。
 
     `-m` 模块名必须精确匹配白名单（不再按根模块前缀放行）。
+    带参解释器选项（-W/-X/--check-hash-based-pycs）会跳过其参数；
+    短选项簇中的 `-m`（如 `-Im`）同样检查模块名。
     """
     if not tokens:
         return False
     i = 1
     while i < len(tokens):
         t = tokens[i]
-        if t == "-c":
+        if t == "-c" or (t.startswith("-c") and not t.startswith("--") and len(t) > 2):
             return False
         if t == "-m":
             if i + 1 >= len(tokens):
                 return False
             return tokens[i + 1] in _PYTHON_SAFE_MODULES
+        if t.startswith("-m") and not t.startswith("--") and len(t) > 2:
+            return t[2:] in _PYTHON_SAFE_MODULES
         if t == "-":
             return False
+        if t in {"-W", "-X", "--check-hash-based-pycs"}:
+            i += 2
+            continue
+        if t.startswith("--check-hash-based-pycs="):
+            i += 1
+            continue
+        if t.startswith("-W") and len(t) > 2:
+            i += 1
+            continue
+        if t.startswith("-X") and not t.startswith("--") and len(t) > 2:
+            i += 1
+            continue
+        if t.startswith("--"):
+            i += 1
+            continue
         if t.startswith("-"):
+            opts = t[1:]
+            j = 0
+            while j < len(opts):
+                c = opts[j]
+                if c == "c":
+                    return False
+                if c == "m":
+                    rest = opts[j + 1 :]
+                    if rest:
+                        return rest in _PYTHON_SAFE_MODULES
+                    if i + 1 >= len(tokens):
+                        return False
+                    return tokens[i + 1] in _PYTHON_SAFE_MODULES
+                if c in {"W", "X"}:
+                    rest = opts[j + 1 :]
+                    if rest:
+                        j = len(opts)
+                        break
+                    i += 1
+                    j = len(opts)
+                    break
+                j += 1
             i += 1
             continue
         return True
@@ -986,7 +1318,7 @@ def _is_safe_python(tokens: list[str]) -> bool:
 
 
 def _is_safe_awk(tokens: list[str]) -> bool:
-    """简单文本处理可放行；含 system()/管道/getline/-i inplace 的需确认。"""
+    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l 的需确认。"""
     joined = " ".join(tokens[1:])
     if re.search(r"\bsystem\s*\(", joined, re.I):
         return False
@@ -997,6 +1329,10 @@ def _is_safe_awk(tokens: list[str]) -> bool:
     i = 1
     while i < len(tokens):
         t = tokens[i]
+        if t in {"-l", "--load"} or t.startswith("--load="):
+            return False
+        if t.startswith("-l") and not t.startswith("--") and len(t) > 2:
+            return False
         if t in {"-i", "--include"}:
             if i + 1 < len(tokens) and tokens[i + 1].lower() == "inplace":
                 return False
@@ -1143,6 +1479,14 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
         return _is_safe_sort(tokens)
     if base == "uniq":
         return _is_safe_uniq(tokens)
+    if base == "less":
+        return _is_safe_less(tokens)
+    if base == "rg":
+        return _is_safe_rg(tokens)
+    if base == "file":
+        return _is_safe_file_cmd(tokens)
+    if base == "tree":
+        return _is_safe_tree(tokens)
     if base in {"find"}:
         joined = " ".join(tokens[1:]).lower()
         if re.search(
@@ -1168,7 +1512,7 @@ def is_allowlisted_command(command: str) -> bool:
     if _CMD_SUBST.search(text) or _EVAL_WORD.search(text):
         return False
     stripped = _strip_benign_redirects(text)
-    if _REDIRECT_LEFT.search(stripped):
+    if _has_unquoted_redirect(stripped):
         return False
     segments = _split_shell_segments(stripped)
     if not segments:
