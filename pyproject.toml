@@ -1,12 +1,12 @@
 [project]
 name = "lingshu"
-version = "0.4.0"
-description = "灵枢 — 中文优先的终端 AI 编程助手（Codex CLI 风格）"
+version = "0.5.0"
+description = "灵枢 — 中文优先的 AI 编程助手（电脑端桌面 App + 安卓同伴）"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "灵枢" }]
-keywords = ["lingshu", "ai", "cli", "coding-agent"]
+keywords = ["lingshu", "ai", "cli", "desktop", "coding-agent"]
 dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
@@ -21,6 +21,9 @@ cloud = [
     "argon2-cffi>=23.1.0",
     "PyJWT>=2.8.0",
     "cryptography>=42.0.0",
+]
+desktop = [
+    "pywebview>=5.0",
 ]
 dev = [
     "pytest>=8.0",
@@ -40,6 +43,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+lingshu = ["desktop_ui/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

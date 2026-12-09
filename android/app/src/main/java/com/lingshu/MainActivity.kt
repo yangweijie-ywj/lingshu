@@ -1,8 +1,12 @@
 package com.lingshu
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,15 +22,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.core.content.ContextCompat
 import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.google.zxing.integration.android.IntentIntegrator
 import com.lingshu.api.ApprovalInfo
 import com.lingshu.api.ThreadEvent
 import com.lingshu.api.ThreadSummary
 import com.lingshu.data.PreferencesManager
+import com.lingshu.pairing.PairUri
 import com.lingshu.repository.LingshuRepository
 import com.lingshu.viewmodel.*
 import java.text.SimpleDateFormat
@@ -35,13 +41,14 @@ import java.util.*
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialPairUri = intent?.dataString
         setContent {
             LingshuTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    LingshuApp()
+                    LingshuApp(initialPairUri = initialPairUri)
                 }
             }
         }
@@ -58,7 +65,7 @@ fun LingshuTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LingshuApp() {
+fun LingshuApp(initialPairUri: String? = null) {
     val context = LocalContext.current
     val prefsManager = remember { PreferencesManager(context) }
     val navController = rememberNavController()
@@ -72,6 +79,7 @@ fun LingshuApp() {
         composable("pairing") {
             PairingScreen(
                 prefsManager = prefsManager,
+                initialPairUri = initialPairUri,
                 onPaired = { 
                     navController.navigate("sessions") {
                         popUpTo("pairing") { inclusive = true }
@@ -104,9 +112,11 @@ fun LingshuApp() {
 @Composable
 fun PairingScreen(
     prefsManager: PreferencesManager,
-    onPaired: () -> Unit
+    onPaired: () -> Unit,
+    initialPairUri: String? = null
 ) {
     val context = LocalContext.current
+    val activity = context as ComponentActivity
     val repository = remember { LingshuRepository() }
     val viewModel = remember { PairingViewModel(repository, prefsManager) }
     val uiState by viewModel.uiState.collectAsState()
@@ -115,6 +125,67 @@ fun PairingScreen(
     var port by remember { mutableStateOf(prefsManager.port.toString()) }
     var inviteCode by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf(prefsManager.deviceName ?: "Android 手机") }
+    var scanError by remember { mutableStateOf<String?>(null) }
+
+    fun applyPairUri(raw: String) {
+        try {
+            val info = PairUri.parse(raw)
+            host = info.host
+            port = info.port.toString()
+            inviteCode = info.invite
+            scanError = null
+        } catch (e: Exception) {
+            scanError = e.message ?: "无法识别二维码"
+        }
+    }
+
+    val scanLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val intentResult = IntentIntegrator.parseActivityResult(result.resultCode, result.data)
+        val contents = intentResult?.contents
+        if (!contents.isNullOrBlank()) {
+            applyPairUri(contents)
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val integrator = IntentIntegrator(activity)
+            integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            integrator.setPrompt("扫描电脑端「手机遥控」二维码")
+            integrator.setBeepEnabled(false)
+            integrator.setOrientationLocked(false)
+            scanLauncher.launch(integrator.createScanIntent())
+        } else {
+            scanError = "需要相机权限才能扫码；也可手动填写 IP / 端口 / 邀请码"
+        }
+    }
+
+    fun startScan() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val integrator = IntentIntegrator(activity)
+            integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            integrator.setPrompt("扫描电脑端「手机遥控」二维码")
+            integrator.setBeepEnabled(false)
+            integrator.setOrientationLocked(false)
+            scanLauncher.launch(integrator.createScanIntent())
+        } else {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    LaunchedEffect(initialPairUri) {
+        if (!initialPairUri.isNullOrBlank()) {
+            applyPairUri(initialPairUri)
+        }
+    }
     
     LaunchedEffect(uiState) {
         if (uiState is PairingUiState.Success) {
@@ -141,8 +212,28 @@ fun PairingScreen(
             Text(
                 text = "配对电脑端灵枢",
                 style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.padding(bottom = 32.dp)
+                modifier = Modifier.padding(bottom = 16.dp)
             )
+
+            Text(
+                text = "扫描电脑端二维码，或手动填写连接信息",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(bottom = 24.dp)
+            )
+
+            OutlinedButton(
+                onClick = { startScan() },
+                enabled = uiState !is PairingUiState.Loading,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.PhotoCamera, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("扫描二维码")
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
             
             OutlinedTextField(
                 value = host,
@@ -201,10 +292,15 @@ fun PairingScreen(
                 }
             }
             
-            if (uiState is PairingUiState.Error) {
+            val errorText = when {
+                uiState is PairingUiState.Error -> (uiState as PairingUiState.Error).message
+                scanError != null -> scanError
+                else -> null
+            }
+            if (errorText != null) {
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
-                    text = (uiState as PairingUiState.Error).message,
+                    text = errorText,
                     color = MaterialTheme.colorScheme.error,
                     textAlign = TextAlign.Center
                 )

@@ -1,8 +1,9 @@
 # 灵枢（Lingshu）
 
-中文优先的**终端 AI 编程助手**，交互方式接近 OpenAI Codex CLI：在终端里描述任务，灵枢会思考、调用工具、改文件、跑命令，再把结果告诉你。
+中文优先的 **AI 编程助手**，分工对齐 OpenAI Codex：电脑端跑 Agent，手机端遥控。
 
-> 这是独立产品。电脑端是 CLI Agent；安卓 App 作为 Codex 风格的远程同伴：配对后开会话、下任务、看工具输出并批准命令。文件和密钥仍留在电脑上。
+> 电脑端：Windows 桌面 App（本地 Web UI）+ 原有 CLI。文件、密钥、权限留在电脑。  
+> 手机端：安卓同伴 App — 扫码配对、开会话、下任务、看进度、批准危险命令。无公网中继，局域网或 USB 即可。
 
 ```
 灵枢> 把 foo.py 里的 off-by-one 修掉，并跑一下测试
@@ -12,15 +13,16 @@
 已修好边界条件，pytest 全部通过。
 ```
 
-## 功能（版本 0.4.0）
+## 功能（版本 0.5.0）
 
+- **Windows 电脑端桌面 App**：`lingshu desktop` — 三栏界面（项目/会话、对话、审阅），危险命令本机批准，开启手机遥控并显示二维码与邀请码
 - 交互 REPL（提示符 `灵枢>`）与一次性命令 `lingshu "任务"`
 - OpenAI 兼容 Chat Completions + 工具调用（可指向官方、Azure 反代、Ollama / vLLM 等）
 - 工具：`read_file` / `write_file` / `str_replace` / `glob` / `grep` / `run_shell` / `git_status` / `git_diff`
 - Shell 在项目目录内执行；`rm -rf /` 等毁灭性命令直接拒绝；删除/硬重置等需确认
 - 日志与会话记录会脱敏，避免把 `.env` 密钥打到终端
 - `--mock` 与内置冒烟测试**不需要**真实 API Key
-- **安卓同伴 App**：`lingshu serve` + 局域网配对口令；会话列表、实时事件、切换模型、批准/拒绝危险命令
+- **安卓同伴 App**：扫码或手动配对；会话列表、实时事件、切换模型、批准/拒绝危险命令（与电脑端共用会话）
 - **云端模式**：`lingshu cloud` 多用户服务，账号注册/登录、用户自配模型 Key、GitHub OAuth、任务执行与 PR 创建
 
 ## 环境要求
@@ -103,44 +105,62 @@ lingshu --save-session "解释 main.py"
 
 REPL 内命令：`/help` `/config` `/tools` `/clear` `/exit`
 
-## 安卓 App（Codex 同伴模式）
-
-Codex 手机端的核心是：**电脑执行，手机遥控**。灵枢同样拆成两段：
-
-### 电脑端
-
-在电脑上打开两个终端窗口：
+## Windows 电脑端桌面 App
 
 ```bash
-# 窗口 1：启动 HTTP 服务（端口 17820）
-lingshu serve
-# 可选参数：--host 0.0.0.0 --port 17820 --mock
+# 安装（Windows）
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e .
+pip install -e ".[desktop]"   # 可选：原生窗口，否则用浏览器打开
 
-# 窗口 2：USB 连接时必需，保持 adb reverse 转发
+# 启动图形界面（同伴服务 + 三栏 UI）
+lingshu desktop -w .
+# 无密钥联调：lingshu desktop --mock
+```
+
+界面打开 `http://127.0.0.1:17820/app/`：左侧项目与会话、中间对话、右侧审阅；点「手机遥控」显示二维码与 6 位邀请码。
+
+完整说明见 [`docs/windows-desktop.md`](docs/windows-desktop.md)。
+
+## 安卓 App（Codex 同伴模式）
+
+核心是：**电脑执行，手机遥控**。电脑端窗口与手机看到同一批会话。
+
+### 电脑端（二选一）
+
+```bash
+# 推荐：桌面 App（含 /app 界面与手机遥控二维码）
+lingshu desktop
+
+# 或仅 HTTP 服务
+lingshu serve
+# 可选：--host 0.0.0.0 --port 17820 --mock
+
+# USB 连接时另开窗口，保持 adb reverse
 lingshu phone-link
-# 可选参数：--port 17820 --interval 3.0
 ```
 
 **配对说明**：
-- `serve` 启动时打印 **6 位邀请码**（保存在 `~/.lingshu/companion.json`，重启不变）
-- 每台手机用邀请码配对后，获得独立的 token，**无需注册账号**
-- 多人使用：把邀请码发给同事，各自配对即可
-- 办公室 Wi-Fi 通常隔离设备，推荐用 USB + `127.0.0.1`；若局域网互通也可填电脑 IP
+- 邀请码 6 位（`~/.lingshu/companion.json`，重启不变）；二维码内容为 `lingshu://pair?host=...&port=...&invite=...`
+- 每台手机配对后获得独立 token，**无需注册账号**
+- 无公网中继：局域网或 USB（`phone-link`）即可
+- 办公室 Wi-Fi 通常隔离设备，推荐 USB + `127.0.0.1`
 
 ### Android App
 
 使用 Android Studio 打开 `android/` 目录构建并安装（需要 Android 7.0+）。
 
 **配对步骤**：
-1. IP：`127.0.0.1`（USB）或电脑局域网 IP
-2. 端口：`17820`
-3. 邀请码：电脑终端打印的 6 位
-4. 设备名称：可选，如"小明的手机"
+1. 打开 App → **扫描二维码**（电脑端「手机遥控」），或手动填写
+2. 手动时：IP `127.0.0.1`（USB）或电脑局域网 IP；端口 `17820`；邀请码 6 位
+3. 设备名称可选
 
 **已实现**：
-- ✅ HTTP 服务：配对、会话管理、事件流、命令审批、切换模型（`PATCH /v1/settings`）
+- ✅ Windows 桌面 Web UI + `lingshu desktop`
+- ✅ HTTP 服务：配对、会话管理、事件流、命令审批、切换模型 / 工作目录
 - ✅ phone-link 自动保活
-- ✅ Android 同伴 App（Kotlin + Compose）：配对、会话列表、实时事件、任务输入、危险命令批准/拒绝、切换电脑端当前模型
+- ✅ Android 同伴 App：扫码/手动配对、会话列表、实时事件、任务输入、批准/拒绝、切换模型
 
 详见 `android/README.md`。
 
@@ -234,12 +254,12 @@ lingshu --help
 
 ## 刻意未做（后续）
 
-- 图形 IDE / VS Code 插件 / 完整 Cursor 克隆
-- 上架 Google Play；目前用 Android Studio 安装
-- 多 Agent、长期记忆、自动开 PR（部分功能计划在 cloud 模式实现）
-- 沙箱虚拟机 / 完整容器级隔离（目前是目录级 + 命令策略；cloud 模式可选 Docker）
+- 公网中继、OpenAI 账号体系、Computer Use（操控 Windows 桌面应用）
+- macOS 桌面 / iOS；上架 Google Play（目前用 Android Studio 安装）
+- 插件/MCP 市场、git worktree 并行沙箱、内置浏览器
+- 完整 Cursor / VS Code 插件克隆
+- 多 Agent、长期记忆（cloud 模式已有部分 GitHub PR 能力）
 - Anthropic 原生 Messages API（可用兼容网关）
-- 补全式「行内编辑」，目前是对话 + 整段补丁
 
 ## 名称
 

@@ -24,9 +24,16 @@ class Device:
     name: str
     token: str
     created_at: float = field(default_factory=time.time)
+    kind: str = "phone"
 
     def as_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "name": self.name, "token": self.token, "created_at": self.created_at}
+        return {
+            "id": self.id,
+            "name": self.name,
+            "token": self.token,
+            "created_at": self.created_at,
+            "kind": self.kind,
+        }
 
 
 class PairingStore:
@@ -34,20 +41,24 @@ class PairingStore:
         self.path = path or STORE_PATH
         self.invite = _new_invite()
         self.devices: list[Device] = []
+        self.desktop_token: str = ""
         self._load()
 
     def _load(self) -> None:
         if not self.path.is_file():
+            self.ensure_desktop_token()
             self._save()
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
+            self.ensure_desktop_token()
             self._save()
             return
         invite = str(data.get("invite") or "").strip().upper()
         if len(invite) >= 4:
             self.invite = invite
+        self.desktop_token = str(data.get("desktop_token") or "").strip()
         raw_devs = data.get("devices") or []
         self.devices = []
         if isinstance(raw_devs, list):
@@ -63,14 +74,26 @@ class PairingStore:
                         name=str(item.get("name") or "手机"),
                         token=token,
                         created_at=float(item.get("created_at") or time.time()),
+                        kind=str(item.get("kind") or "phone"),
                     )
                 )
+        self.ensure_desktop_token()
         self._save()
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"invite": self.invite, "devices": [d.as_dict() for d in self.devices]}
+        payload = {
+            "invite": self.invite,
+            "desktop_token": self.desktop_token,
+            "devices": [d.as_dict() for d in self.devices],
+        }
         self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def ensure_desktop_token(self) -> str:
+        """本机桌面 App 使用的持久口令（不经过邀请码配对）。"""
+        if not self.desktop_token:
+            self.desktop_token = secrets.token_urlsafe(24)
+        return self.desktop_token
 
     def rotate_invite(self) -> str:
         self.invite = _new_invite()
@@ -84,6 +107,10 @@ class PairingStore:
         got = (provided or "").strip()
         if not got:
             return False
+        if self.desktop_token and len(self.desktop_token) == len(got) and secrets.compare_digest(
+            self.desktop_token, got
+        ):
+            return True
         for token in self.tokens():
             if len(token) == len(got) and secrets.compare_digest(token, got):
                 return True

@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>灵枢 — 电脑端</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">灵枢</span>
+        <span class="brand-sub">电脑端 · Windows</span>
+      </div>
+      <div class="top-meta" id="top-meta">连接中…</div>
+      <button type="button" class="btn ghost" id="btn-connection">手机遥控</button>
+    </header>
+
+    <main class="layout">
+      <aside class="col left">
+        <section class="panel">
+          <h2>项目</h2>
+          <p class="muted" id="workdir-label">工作目录</p>
+          <div class="row">
+            <input id="workdir-input" type="text" placeholder="例如 C:\\Users\\me\\project" />
+            <button type="button" class="btn" id="btn-workdir">切换</button>
+          </div>
+        </section>
+        <section class="panel grow">
+          <div class="row between">
+            <h2>会话</h2>
+            <button type="button" class="btn primary" id="btn-new-thread">新建</button>
+          </div>
+          <ul id="thread-list" class="thread-list"></ul>
+        </section>
+      </aside>
+
+      <section class="col center">
+        <div class="panel grow chat-panel">
+          <div class="row between chat-head">
+            <h2 id="thread-title">选择或新建会话</h2>
+            <span class="badge" id="thread-status"></span>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="chat-form" class="chat-form">
+            <textarea id="chat-input" rows="3" placeholder="描述任务，例如：修复测试失败并提交说明…" disabled></textarea>
+            <button type="submit" class="btn primary" id="btn-send" disabled>发送</button>
+          </form>
+        </div>
+      </section>
+
+      <aside class="col right">
+        <section class="panel grow">
+          <h2>审阅</h2>
+          <p class="muted">工具输出、改动预览与危险命令审批</p>
+          <div id="review-log" class="review-log"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <dialog id="connection-dialog">
+    <form method="dialog" class="dialog-card">
+      <h2>允许手机控制这台电脑</h2>
+      <p class="muted">手机扫码配对后，可远程开会话、下任务、批准命令。电脑需保持本程序在线。无公网中继，请用局域网或 USB + phone-link。</p>
+      <div class="conn-grid">
+        <div id="qrcode" class="qrbox"></div>
+        <div class="conn-fields">
+          <label>连接地址 <strong id="conn-host">—</strong></label>
+          <label>端口 <strong id="conn-port">—</strong></label>
+          <label>邀请码 <strong id="conn-invite" class="invite">—</strong></label>
+          <label class="full">配对串 <code id="conn-uri">—</code></label>
+          <p class="muted" id="conn-hint"></p>
+        </div>
+      </div>
+      <menu>
+        <button type="submit" class="btn primary" value="ok">关闭</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="approval-dialog">
+    <form method="dialog" class="dialog-card">
+      <h2>需要批准</h2>
+      <p id="approval-reason" class="approval-reason"></p>
+      <menu>
+        <button type="button" class="btn danger" id="btn-reject">拒绝</button>
+        <button type="button" class="btn primary" id="btn-approve">批准</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script src="qrcode.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
