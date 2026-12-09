@@ -137,12 +137,10 @@ lingshu phone-link
 3. 邀请码：电脑终端打印的 6 位
 4. 设备名称：可选，如"小明的手机"
 
-**v0.4.0 实现**：
-- ✅ HTTP 服务：配对、会话管理、事件流、命令审批
+**已实现**：
+- ✅ HTTP 服务：配对、会话管理、事件流、命令审批、切换模型（`PATCH /v1/settings`）
 - ✅ phone-link 自动保活
-- ✅ Android 应用脚手架（Kotlin + Compose）
-
-**后续迭代**：完整 HTTP 客户端、实时事件展示、任务输入、命令批准弹窗、模型切换。
+- ✅ Android 同伴 App（Kotlin + Compose）：配对、会话列表、实时事件、任务输入、危险命令批准/拒绝、切换电脑端当前模型
 
 详见 `android/README.md`。
 
