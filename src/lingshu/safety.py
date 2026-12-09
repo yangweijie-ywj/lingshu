@@ -79,7 +79,6 @@ _SAFE_BINARIES = {
     "id",
     "uname",
     "hostname",
-    "env",
     "printenv",
     "echo",
     "printf",
@@ -96,7 +95,6 @@ _SAFE_BINARIES = {
     "uniq",
     "cut",
     "tr",
-    "awk",
     "grep",
     "egrep",
     "fgrep",
@@ -132,6 +130,27 @@ _SAFE_BINARIES = {
     "cp",
     "mkdir",
     "touch",
+}
+
+# env 会吃掉选项 / NAME=VALUE 后执行真实命令，必须剥开再检查
+_ENV_OPT_WITH_ARG = {
+    "-u",
+    "--unset",
+    "-C",
+    "--chdir",
+    "-S",
+    "--split-string",
+}
+_ENV_OPT_BARE = {
+    "-",
+    "-i",
+    "--ignore-environment",
+    "-0",
+    "--null",
+    "--help",
+    "--version",
+    "-v",
+    "--debug",
 }
 
 _GIT_SAFE_SUB = {
@@ -249,6 +268,50 @@ def _tokens(segment: str) -> list[str]:
         return segment.split()
 
 
+def _command_base(token: str) -> str:
+    base = (token or "").lower().rsplit("/", 1)[-1]
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _unwrap_env(tokens: list[str]) -> list[str] | None:
+    """剥开 env 选项与赋值，返回后续真实命令；仅 env 自身则 []；无法解析返回 None。"""
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _ENV_OPT_BARE:
+            i += 1
+            continue
+        if t in _ENV_OPT_WITH_ARG:
+            i += 2
+            continue
+        if t.startswith("--unset=") or t.startswith("--chdir=") or t.startswith("--split-string="):
+            i += 1
+            continue
+        if t.startswith("-"):
+            # 未知选项：保守起见不放行
+            return None
+        if "=" in t and not t.startswith("=") and t.index("=") > 0:
+            i += 1
+            continue
+        return tokens[i:]
+    return []
+
+
+def _is_safe_awk(tokens: list[str]) -> bool:
+    """简单文本处理可放行；含 system()/管道/getline 的需确认。"""
+    joined = " ".join(tokens[1:])
+    if re.search(r"\bsystem\s*\(", joined, re.I):
+        return False
+    if re.search(r"\bgetline\b", joined, re.I):
+        return False
+    # awk 程序里的 | "cmd" 可执行外部命令
+    if "|" in joined:
+        return False
+    return True
+
+
 def _is_safe_git(tokens: list[str]) -> bool:
     if len(tokens) < 2:
         return False
@@ -292,15 +355,23 @@ def _is_safe_python(tokens: list[str]) -> bool:
 
 
 def _is_safe_segment(segment: str) -> bool:
-    tokens = _tokens(segment)
+    return _is_safe_tokens(_tokens(segment))
+
+
+def _is_safe_tokens(tokens: list[str]) -> bool:
     if not tokens:
         return False
-    first = tokens[0].lower()
-    # 去掉路径前缀：/usr/bin/ls → ls
-    base = first.rsplit("/", 1)[-1]
-    if base.endswith(".exe"):
-        base = base[:-4]
+    base = _command_base(tokens[0])
 
+    if base in {"env"}:
+        rest = _unwrap_env(tokens)
+        if rest is None:
+            return False
+        if not rest:
+            return True
+        return _is_safe_tokens(rest)
+    if base in {"awk", "gawk", "mawk", "nawk"}:
+        return _is_safe_awk(tokens)
     if base in {"git"}:
         return _is_safe_git(tokens)
     if base in {"python", "python3", "py"}:

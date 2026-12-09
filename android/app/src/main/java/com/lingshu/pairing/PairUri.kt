@@ -1,7 +1,9 @@
 package com.lingshu.pairing
 
-import org.json.JSONException
-import org.json.JSONObject
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
+import com.google.gson.JsonSyntaxException
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -23,6 +25,8 @@ object PairUri {
      * 解析电脑端二维码内容。
      * 支持：lingshu://pair?host=...&port=...&invite=...
      * 以及兼容 JSON：{"host":"...","port":17820,"invite":"..."}
+     *
+     * JSON 使用 Gson（而非 android.jar 里的 org.json stub），以便 JVM 单元测试可用。
      */
     fun parse(raw: String): PairInfo {
         val text = raw.trim()
@@ -30,22 +34,11 @@ object PairUri {
             throw IllegalArgumentException("配对内容为空")
         }
         if (text.startsWith("{")) {
-            val data = try {
-                JSONObject(text)
-            } catch (e: JSONException) {
-                throw IllegalArgumentException("配对 JSON 无效")
-            }
-            val host = when {
-                !data.has("host") || data.isNull("host") -> ""
-                else -> data.get("host").toString().trim()
-            }
-            val invite = when {
-                data.has("invite") && !data.isNull("invite") ->
-                    data.get("invite").toString().trim().uppercase()
-                data.has("code") && !data.isNull("code") ->
-                    data.get("code").toString().trim().uppercase()
-                else -> ""
-            }
+            val data = parseJsonObject(text)
+            val host = jsonScalarText(data, "host")
+            val invite = jsonScalarText(data, "invite").ifEmpty {
+                jsonScalarText(data, "code")
+            }.uppercase()
             val port = parseJsonPort(data)
             return validate(host, port, invite)
         }
@@ -81,20 +74,66 @@ object PairUri {
         return validate(host, port, invite)
     }
 
-    private fun parseJsonPort(data: JSONObject): Int {
-        if (!data.has("port") || data.isNull("port")) {
+    private fun parseJsonObject(text: String): JsonObject {
+        return try {
+            @Suppress("DEPRECATION")
+            val element = JsonParser().parse(text)
+            if (!element.isJsonObject) {
+                throw IllegalArgumentException("配对 JSON 无效")
+            }
+            element.asJsonObject
+        } catch (e: JsonSyntaxException) {
+            throw IllegalArgumentException("配对 JSON 无效")
+        } catch (e: IllegalStateException) {
+            throw IllegalArgumentException("配对 JSON 无效")
+        }
+    }
+
+    private fun jsonScalarText(data: JsonObject, key: String): String {
+        if (!data.has(key) || data.get(key).isJsonNull) {
+            return ""
+        }
+        val el = data.get(key)
+        if (!el.isJsonPrimitive) {
+            return el.toString().trim()
+        }
+        val prim = el.asJsonPrimitive
+        return when {
+            prim.isString -> prim.asString.trim()
+            else -> prim.asStringCompat().trim()
+        }
+    }
+
+    /** 数字 / 布尔转成与 Python str() 接近的文本（host:123 → "123"）。 */
+    private fun JsonPrimitive.asStringCompat(): String {
+        return if (isString) {
+            asString
+        } else {
+            toString().trim('"')
+        }
+    }
+
+    private fun parseJsonPort(data: JsonObject): Int {
+        if (!data.has("port") || data.get("port").isJsonNull) {
             return 17820
         }
-        return when (val value = data.get("port")) {
-            is Boolean -> throw IllegalArgumentException("端口无效")
-            is Number -> {
-                val asDouble = value.toDouble()
+        val el = data.get("port")
+        if (!el.isJsonPrimitive) {
+            throw IllegalArgumentException("端口无效")
+        }
+        val value = el.asJsonPrimitive
+        return when {
+            value.isBoolean -> throw IllegalArgumentException("端口无效")
+            value.isNumber -> {
+                val asDouble = value.asDouble
                 if (asDouble % 1.0 != 0.0) {
                     throw IllegalArgumentException("端口无效")
                 }
                 val asLong = try {
-                    value.toLong()
-                } catch (e: Exception) {
+                    value.asLong
+                } catch (e: NumberFormatException) {
+                    throw IllegalArgumentException("端口无效")
+                } catch (e: UnsupportedOperationException) {
                     throw IllegalArgumentException("端口无效")
                 }
                 if (asLong < 1L || asLong > 65535L) {
@@ -102,8 +141,8 @@ object PairUri {
                 }
                 asLong.toInt()
             }
-            is String -> {
-                val trimmed = value.trim()
+            value.isString -> {
+                val trimmed = value.asString.trim()
                 if (trimmed.isEmpty()) 17820 else parsePortText(trimmed)
             }
             else -> throw IllegalArgumentException("端口无效")

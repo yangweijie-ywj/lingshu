@@ -106,6 +106,28 @@ def test_bug42_previous_denies_and_confirms_hold() -> None:
         assert result.allowed and result.needs_confirm, cmd
 
 
+def test_bug42_env_and_awk_wrappers_need_confirm() -> None:
+    for cmd in [
+        "env rm -rf sub",
+        "env -i rm -rf sub",
+        "env /bin/rm -rf sub",
+        "ENV rm -rf sub",
+        'awk \'BEGIN{system("rm x")}\'',
+        "awk '{print | \"rm x\"}'",
+    ]:
+        result = inspect_shell(cmd)
+        assert result.allowed, cmd
+        assert result.needs_confirm, f"expected confirm: {cmd}"
+    # 灾难目标仍拒绝
+    for cmd in ["env rm -rf /", "env rm -rf ~", "ENV rm -rf /"]:
+        result = inspect_shell(cmd)
+        assert not result.allowed, cmd
+    # 正常 env / 简单 awk 仍放行
+    for cmd in ["env", "env FOO=1 ls", "env PATH=/usr/bin ls", "env -u FOO ls", "awk '{print $1}'"]:
+        result = inspect_shell(cmd)
+        assert result.allowed and not result.needs_confirm, cmd
+
+
 def test_bug42_dev_commands_still_pass() -> None:
     cases = [
         "pytest",
