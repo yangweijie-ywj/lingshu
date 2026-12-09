@@ -41,7 +41,10 @@ def local_ipv4() -> str:
 
 
 def _is_loopback_bind(host: str) -> bool:
-    return (host or "").strip().lower() in {"127.0.0.1", "::1", "localhost"}
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h in {"127.0.0.1", "::1", "localhost"}
 
 
 def display_host_for_bind(bind_host: str) -> str:

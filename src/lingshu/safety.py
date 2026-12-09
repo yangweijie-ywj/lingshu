@@ -1,4 +1,8 @@
-"""Shell 安全策略：拒绝清单 + 需确认清单。"""
+"""Shell 安全策略：拒绝清单 + 安全白名单；其余默认需确认。
+
+黑名单无法穷尽命令替换 / 解释器删除等绕过；因此对非白名单命令默认要求确认。
+白名单覆盖常见只读与正常开发命令，避免误伤。
+"""
 
 from __future__ import annotations
 
@@ -47,65 +51,166 @@ _DENY = [
     re.compile(r"iex\s*\(.*downloadstring", re.I),
 ]
 
-_CONFIRM = [
-    re.compile(r"\brm\b", re.I),
-    re.compile(r"\brmdir\b", re.I),
-    re.compile(r"\bunlink\b", re.I),
-    re.compile(r"\bdel\b", re.I),
-    re.compile(r"\berase\b", re.I),
-    re.compile(r"remove-item\b", re.I),
-    # find -delete / -exec 危险命令
-    re.compile(r"\bfind\b.+\s-delete\b", re.I),
-    re.compile(r"\bfind\b.+\s-exec\b.+\b(rm|shred|unlink)\b", re.I),
-    # python / ruby 删除文件
-    re.compile(r"\b(python3?|py)\b.*\bshutil\.rmtree\b", re.I),
-    re.compile(r"\brmtree\s*\(", re.I),
-    re.compile(r"\b(python3?|py)\b.*\bos\.(remove|unlink)\s*\(", re.I),
-    re.compile(r"\bos\.(remove|unlink)\s*\(", re.I),
-    re.compile(r"\bruby\b.*\bFile\.(delete|unlink)\b", re.I),
-    re.compile(r"\bFile\.(delete|unlink)\s*\(", re.I),
-    # shred 安全擦除
-    re.compile(r"\bshred\b", re.I),
-    # node 删除：fs.rmSync / require('fs').rmSync / unlinkSync
-    re.compile(r"\bnode\b.+\b(rmSync|unlinkSync)\b", re.I),
-    re.compile(r"\bfs\.(rmSync|rm|unlinkSync|unlink)\s*\(", re.I),
-    re.compile(r"\)\.(rmSync|unlinkSync)\s*\(", re.I),
-    # dd 写文件（非 /dev/ 的 of= 在 deny 之外仍需确认）
-    re.compile(r"\bdd\b.+\bof\s*=", re.I),
-    # 用空设备/tee 覆盖文件
-    re.compile(r"\bcp\b.+/dev/null\b", re.I),
-    re.compile(r"\btee\b", re.I),
-    # 移动/覆盖可能离开工作区
-    re.compile(r"\bmv\b", re.I),
-    # 管道到 shell（含 base64|sh 等）
-    re.compile(r"\|\s*(ba)?sh\b", re.I),
-    re.compile(r"\|\s*zsh\b", re.I),
-    # shell 重定向写/清空文件：cmd > file、1> file、>| file
-    re.compile(r"(^|[\s;|&])>\s*(?!>|/dev/null\b|&)[^\s|&;]+", re.I),
-    re.compile(r"(^|[\s;|&])\d>\s*(?!&|/dev/null\b)[^\s|&;]+", re.I),
-    re.compile(r">\|", re.I),
-    re.compile(r"\btruncate\s+(-s|--size)\s*0\b", re.I),
-    re.compile(r"git\s+reset\s+--hard", re.I),
-    re.compile(r"git\s+clean\b", re.I),
-    re.compile(r"git\s+restore\b", re.I),
-    re.compile(r"git\s+checkout\s+--\s", re.I),
-    re.compile(r"git\s+checkout\s+\.", re.I),
-    re.compile(r"git\s+push\s+.*--force", re.I),
-    re.compile(r"git\s+push\s+-f\b", re.I),
-    re.compile(r"\brsync\b.*--delete\b", re.I),
-    re.compile(r"\bdrop\s+(table|database|schema)\b", re.I),
-    re.compile(r"\btruncate\s+table\b", re.I),
-    re.compile(r"\bdelete\s+from\b", re.I),
-    re.compile(r"chmod\s+-R\s+777", re.I),
-    # 去掉全部权限
-    re.compile(r"chmod\s+(-R\s+)?0+\b", re.I),
-    re.compile(r"\bmkfs\b", re.I),
-    re.compile(r"pip\s+uninstall", re.I),
-    re.compile(r"npm\s+uninstall\s+-g", re.I),
-    re.compile(r"\bkill\s+-9\b", re.I),
-    re.compile(r"stop-process\b", re.I),
-    re.compile(r"\bformat-volume\b", re.I),
-]
+# 命令替换 / 进程替换：无法静态确认最终执行内容
+_CMD_SUBST = re.compile(r"\$\(|`|<\(")
+_EVAL_WORD = re.compile(r"(^|[\s;|&])eval\b", re.I)
+_BENIGN_REDIRECT = re.compile(
+    r"(?:(?:\d)?>>?\s*/dev/null|&>\s*/dev/null|2>>?\s*/dev/null)",
+    re.I,
+)
+_REDIRECT_LEFT = re.compile(r">>?|>\||<\s*[^=]")
+
+# 常见只读 / 信息类工具（单段命令的首词）
+_SAFE_BINARIES = {
+    "ls",
+    "dir",
+    "cat",
+    "head",
+    "tail",
+    "pwd",
+    "whoami",
+    "date",
+    "which",
+    "type",
+    "file",
+    "wc",
+    "du",
+    "df",
+    "id",
+    "uname",
+    "hostname",
+    "env",
+    "printenv",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "md5sum",
+    "sha256sum",
+    "sha1sum",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "awk",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "find",
+    "tree",
+    "less",
+    "more",
+    "clear",
+    "sleep",
+    "stat",
+    "diff",
+    "cmp",
+    "comm",
+    "column",
+    "nl",
+    "od",
+    "hexdump",
+    "strings",
+    "jq",
+    "base64",
+    "seq",
+    "cal",
+    "uptime",
+    "free",
+    "ps",
+    "top",
+    "curl",
+    "wget",
+    "http",
+    "httpx",
+    # 非破坏性写入（开发常用）
+    "cp",
+    "mkdir",
+    "touch",
+}
+
+_GIT_SAFE_SUB = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "add",
+    "commit",
+    "push",
+    "pull",
+    "fetch",
+    "stash",
+    "branch",
+    "tag",
+    "remote",
+    "blame",
+    "rev-parse",
+    "ls-files",
+    "ls-remote",
+    "describe",
+    "config",
+    "init",
+    "clone",
+    "version",
+    "help",
+    "shortlog",
+    "cherry",
+    "merge-base",
+    "symbolic-ref",
+    "rev-list",
+    "name-rev",
+    "cat-file",
+    "grep",
+}
+
+_NPM_SAFE_SUB = {
+    "install",
+    "ci",
+    "test",
+    "run",
+    "start",
+    "build",
+    "pack",
+    "publish",
+    "version",
+    "outdated",
+    "list",
+    "ls",
+    "view",
+    "info",
+    "ping",
+    "cache",
+    "exec",
+    "npx",
+    "audit",
+    "fund",
+    "doctor",
+    "help",
+}
+
+_PYTHON_SAFE_MODULES = {
+    "pytest",
+    "unittest",
+    "http.server",
+    "pip",
+    "build",
+    "ensurepip",
+    "venv",
+    "site",
+    "sysconfig",
+    "json.tool",
+    "ruff",
+    "mypy",
+    "black",
+    "isort",
+    "flake8",
+    "pylint",
+}
 
 
 @dataclass(frozen=True)
@@ -129,6 +234,209 @@ def normalize_command(command: str) -> str:
     return " ".join(parts)
 
 
+def _strip_benign_redirects(text: str) -> str:
+    return _BENIGN_REDIRECT.sub(" ", text).strip()
+
+
+def _split_shell_segments(text: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"(?:&&|\|\||\||;)", text) if seg.strip()]
+
+
+def _tokens(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _is_safe_git(tokens: list[str]) -> bool:
+    if len(tokens) < 2:
+        return False
+    sub = tokens[1].lower()
+    if sub not in _GIT_SAFE_SUB:
+        return False
+    joined = " ".join(tokens[1:]).lower()
+    if sub == "push" and re.search(r"(^|\s)(-f|--force|--force-with-lease)(\s|$)", joined):
+        return False
+    if sub == "branch" and re.search(r"(^|\s)(-D|-d|--delete)(\s|$)", joined):
+        return False
+    if sub == "stash" and re.search(r"(^|\s)(drop|clear)(\s|$)", joined):
+        return False
+    return True
+
+
+def _is_safe_python(tokens: list[str]) -> bool:
+    """允许 python script.py / python -m pytest；不允许 python -c。"""
+    if not tokens:
+        return False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "-c":
+            return False
+        if t == "-m":
+            if i + 1 >= len(tokens):
+                return False
+            mod = tokens[i + 1]
+            if mod in _PYTHON_SAFE_MODULES:
+                return True
+            root = mod.split(".", 1)[0]
+            return root in {m.split(".", 1)[0] for m in _PYTHON_SAFE_MODULES}
+        if t == "-":
+            return False
+        if t.startswith("-"):
+            i += 1
+            continue
+        return True
+    return False
+
+
+def _is_safe_segment(segment: str) -> bool:
+    tokens = _tokens(segment)
+    if not tokens:
+        return False
+    first = tokens[0].lower()
+    # 去掉路径前缀：/usr/bin/ls → ls
+    base = first.rsplit("/", 1)[-1]
+    if base.endswith(".exe"):
+        base = base[:-4]
+
+    if base in {"git"}:
+        return _is_safe_git(tokens)
+    if base in {"python", "python3", "py"}:
+        return _is_safe_python(tokens)
+    if base == "cp":
+        joined = " ".join(tokens).lower()
+        # cp /dev/null 用于清空文件，需确认
+        if "/dev/null" in joined or re.search(r"(^|[\s/\\])nul(\s|$)", joined):
+            return False
+        return True
+    if base in {"npm", "pnpm", "yarn", "bun"}:
+        if len(tokens) < 2:
+            return False
+        sub = tokens[1].lower()
+        if base == "npm" and sub == "uninstall" and any(t in {"-g", "--global"} for t in tokens[2:]):
+            return False
+        return sub in _NPM_SAFE_SUB or base in {"pnpm", "yarn", "bun"}
+    if base in {"pip", "pip3"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "install",
+            "list",
+            "show",
+            "freeze",
+            "check",
+            "wheel",
+            "download",
+            "help",
+        }
+    if base in {"uv"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "sync",
+            "pip",
+            "run",
+            "add",
+            "remove",
+            "lock",
+            "tree",
+            "version",
+            "python",
+            "venv",
+            "build",
+            "help",
+        }
+    if base in {"poetry"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "install",
+            "add",
+            "remove",
+            "lock",
+            "run",
+            "show",
+            "version",
+            "check",
+            "build",
+            "help",
+        }
+    if base in {"cargo"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "build",
+            "test",
+            "check",
+            "run",
+            "clippy",
+            "fmt",
+            "tree",
+            "metadata",
+            "fetch",
+            "help",
+            "version",
+        }
+    if base in {"go"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "test",
+            "build",
+            "run",
+            "vet",
+            "fmt",
+            "mod",
+            "list",
+            "version",
+            "env",
+            "help",
+        }
+    if base in {"make", "gmake"}:
+        return True
+    if base in {"mvn", "gradle", "gradlew"}:
+        return True
+    if base in {"ruff", "black", "isort", "mypy", "flake8", "pylint", "pytest"}:
+        return True
+    if base in {"docker"}:
+        return len(tokens) >= 2 and tokens[1].lower() in {
+            "build",
+            "images",
+            "ps",
+            "logs",
+            "inspect",
+            "version",
+            "info",
+            "compose",
+            "pull",
+            "tag",
+            "help",
+        }
+    if base in {"sed"}:
+        # 原地编辑需确认
+        return not any(t == "-i" or t.startswith("-i") for t in tokens[1:])
+    if base in {"find"}:
+        joined = " ".join(tokens[1:]).lower()
+        if re.search(r"(^|\s)-(delete|exec|execdir)(\s|$)", joined):
+            return False
+        return True
+    if base in _SAFE_BINARIES:
+        return True
+    if base in {"bash", "sh", "zsh", "dash", "node", "nodejs", "deno", "ruby", "perl"}:
+        # 解释器直接跑脚本文件在白名单外需确认（内容不可见）；
+        # 但「正常开发」允许 python script.py；shell/node -e/-c 一律需确认。
+        return False
+    return False
+
+
+def is_allowlisted_command(command: str) -> bool:
+    """判断规范化后的命令是否属于可直接放行的安全/开发命令。"""
+    text = (command or "").strip()
+    if not text:
+        return False
+    if _CMD_SUBST.search(text) or _EVAL_WORD.search(text):
+        return False
+    stripped = _strip_benign_redirects(text)
+    if _REDIRECT_LEFT.search(stripped):
+        return False
+    segments = _split_shell_segments(stripped)
+    if not segments:
+        return False
+    return all(_is_safe_segment(seg) for seg in segments)
+
+
 def inspect_shell(command: str) -> ShellDecision:
     text = normalize_command(command)
     if not text:
@@ -136,7 +444,12 @@ def inspect_shell(command: str) -> ShellDecision:
     for pat in _DENY:
         if pat.search(text):
             return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {text}")
-    for pat in _CONFIRM:
-        if pat.search(text):
-            return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")
-    return ShellDecision(True, False, "")
+    # 原始命令也查一遍 deny（防止规范化丢掉的危险形态）
+    raw = (command or "").strip()
+    if raw != text:
+        for pat in _DENY:
+            if pat.search(raw):
+                return ShellDecision(False, False, f"拒绝执行高危命令（匹配安全策略）: {raw}")
+    if is_allowlisted_command(text) or is_allowlisted_command(raw):
+        return ShellDecision(True, False, "")
+    return ShellDecision(True, True, f"该命令可能有破坏性，需要确认: {text}")

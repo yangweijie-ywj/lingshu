@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import unquote, urlencode, urlparse
 
@@ -66,12 +67,19 @@ def _parse_port(raw: Any, *, missing_default: bool = True) -> int:
         raise ValueError("端口无效")
     if isinstance(raw, bool):
         raise ValueError("端口无效")
-    if isinstance(raw, int):
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError("端口无效")
+        port = int(raw)
+    elif isinstance(raw, int):
         port = raw
     else:
         text = str(raw).strip()
         if not text:
             return DEFAULT_PORT
+        # 与安卓对齐：只接受纯十进制数字，拒绝 +17820、1_7820 等
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError("端口无效")
         try:
             port = int(text)
         except ValueError as exc:

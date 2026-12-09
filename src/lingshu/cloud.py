@@ -309,10 +309,12 @@ class TaskRunner:
                 key, base_url, model = cfg
                 llm = OpenAICompatClient(Settings(workdir=workdir, api_key=key, base_url=base_url, model=model))
                 settings = llm.settings
+            # 有 Docker 沙箱时可自动放行「需确认」命令（破坏范围在容器内）；
+            # --no-sandbox 时不自动放行，无交互确认回调则拒绝执行。
             agent = Agent(
                 settings,
                 llm,
-                auto_approve=True,
+                auto_approve=bool(self.sandbox),
                 runner=DockerRunner() if self.sandbox else None,
                 on_event=lambda kind, payload: self._push(task, kind, payload),
             )

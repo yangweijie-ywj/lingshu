@@ -1,6 +1,12 @@
 package com.lingshu.pairing
 
-import java.net.URLDecoder
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 
 data class PairInfo(
     val host: String,
@@ -11,8 +17,7 @@ data class PairInfo(
 object PairUri {
     private const val SCHEME = "lingshu"
     private const val PATH = "pair"
-    private val JSON_STRING = Regex(""""(\w+)"\s*:\s*"([^"]*)"""")
-    private val JSON_NUMBER = Regex(""""(\w+)"\s*:\s*(\d+)""")
+    private val PORT_DIGITS = Regex("""^\d+$""")
 
     /**
      * 解析电脑端二维码内容。
@@ -25,22 +30,23 @@ object PairUri {
             throw IllegalArgumentException("配对内容为空")
         }
         if (text.startsWith("{")) {
-            val strings = JSON_STRING.findAll(text).associate { it.groupValues[1] to it.groupValues[2] }
-            val numbers = JSON_NUMBER.findAll(text).associate { it.groupValues[1] to it.groupValues[2].toInt() }
-            val host = strings["host"]?.trim().orEmpty()
-            val invite = (strings["invite"] ?: strings["code"]).orEmpty().trim().uppercase()
-            // 与 Python 对齐：缺省/空 → 17820；非数字字符串 → 端口无效
-            val port = when {
-                numbers.containsKey("port") -> numbers.getValue("port")
-                else -> {
-                    val raw = strings["port"]
-                    when {
-                        raw == null || raw.isBlank() -> 17820
-                        else -> raw.toIntOrNull()
-                            ?: throw IllegalArgumentException("端口无效")
-                    }
-                }
+            val data = try {
+                JSONObject(text)
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("配对 JSON 无效")
             }
+            val host = when {
+                !data.has("host") || data.isNull("host") -> ""
+                else -> data.get("host").toString().trim()
+            }
+            val invite = when {
+                data.has("invite") && !data.isNull("invite") ->
+                    data.get("invite").toString().trim().uppercase()
+                data.has("code") && !data.isNull("code") ->
+                    data.get("code").toString().trim().uppercase()
+                else -> ""
+            }
+            val port = parseJsonPort(data)
             return validate(host, port, invite)
         }
 
@@ -70,10 +76,50 @@ object PairUri {
         val portRaw = params["port"]
         val port = when {
             portRaw.isNullOrBlank() -> 17820
-            else -> portRaw.toIntOrNull()
-                ?: throw IllegalArgumentException("端口无效")
+            else -> parsePortText(portRaw)
         }
         return validate(host, port, invite)
+    }
+
+    private fun parseJsonPort(data: JSONObject): Int {
+        if (!data.has("port") || data.isNull("port")) {
+            return 17820
+        }
+        return when (val value = data.get("port")) {
+            is Boolean -> throw IllegalArgumentException("端口无效")
+            is Number -> {
+                val asDouble = value.toDouble()
+                if (asDouble % 1.0 != 0.0) {
+                    throw IllegalArgumentException("端口无效")
+                }
+                val asLong = try {
+                    value.toLong()
+                } catch (e: Exception) {
+                    throw IllegalArgumentException("端口无效")
+                }
+                if (asLong < 1L || asLong > 65535L) {
+                    throw IllegalArgumentException("端口无效")
+                }
+                asLong.toInt()
+            }
+            is String -> {
+                val trimmed = value.trim()
+                if (trimmed.isEmpty()) 17820 else parsePortText(trimmed)
+            }
+            else -> throw IllegalArgumentException("端口无效")
+        }
+    }
+
+    private fun parsePortText(raw: String): Int {
+        if (!PORT_DIGITS.matches(raw.trim())) {
+            throw IllegalArgumentException("端口无效")
+        }
+        val port = raw.trim().toIntOrNull()
+            ?: throw IllegalArgumentException("端口无效")
+        if (port !in 1..65535) {
+            throw IllegalArgumentException("端口无效")
+        }
+        return port
     }
 
     private fun parseQuery(query: String): Map<String, String> {
@@ -87,17 +133,44 @@ object PairUri {
             try {
                 out[decodeComponent(key)] = decodeComponent(value)
             } catch (e: IllegalArgumentException) {
-                // 非法百分号编码：跳过该参数（与 Python parse_qs 忽略坏值对齐）
+                // 非法百分号编码 / 非法 UTF-8：跳过该参数（与 Python 对齐）
                 continue
             }
         }
         return out
     }
 
+    /**
+     * RFC 3986 百分号解码：保留 `+` 为加号（不按 application/x-www-form-urlencoded 转空格）；
+     * 解码后的字节按严格 UTF-8 解释，非法序列抛错。
+     */
     private fun decodeComponent(value: String): String {
+        val buf = ByteArrayOutputStream()
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%') {
+                if (i + 2 >= value.length) {
+                    throw IllegalArgumentException("配对内容编码无效")
+                }
+                val hex = value.substring(i + 1, i + 3)
+                val b = hex.toIntOrNull(16)
+                    ?: throw IllegalArgumentException("配对内容编码无效")
+                buf.write(b)
+                i += 3
+            } else {
+                val encoded = c.toString().toByteArray(StandardCharsets.UTF_8)
+                buf.write(encoded)
+                i++
+            }
+        }
         return try {
-            URLDecoder.decode(value, Charsets.UTF_8.name())
-        } catch (e: IllegalArgumentException) {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(buf.toByteArray()))
+                .toString()
+        } catch (e: CharacterCodingException) {
             throw IllegalArgumentException("配对内容编码无效")
         }
     }
