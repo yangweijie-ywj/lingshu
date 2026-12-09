@@ -9,10 +9,10 @@ import pytest
 from lingshu.safety import inspect_shell
 
 
-# --- BUG-46：GNU sed e/E 与 -f 需确认 ---
+# --- BUG-46：sed 默认需确认（含 e/E、w 写文件、-f、只读替换） ---
 
 
-def test_bug46_sed_exec_and_file_need_confirm() -> None:
+def test_bug46_sed_defaults_to_confirm() -> None:
     for cmd in [
         "sed '1e rm -rf victim' f",
         "sed -e 'e id' f",
@@ -21,28 +21,27 @@ def test_bug46_sed_exec_and_file_need_confirm() -> None:
         "sed --file script.sed f",
         "sed --file=script.sed f",
         "sed --file=- f",
-        "sed -f- f",  # 从 stdin 读脚本，内容不可见
+        "sed -f- f",
         "sed -nf script.sed",
         "sed 's/foo/bar/e' f",
-        "sed 's/foo/rm -rf x/e' f",  # 引号内带空格的 s///e（规范化拆碎后也不得放行）
+        "sed 's/foo/rm -rf x/e' f",
         'sed "s/foo/rm -rf x/e" f',
-        "sed -i d keep.txt",  # 原有：原地编辑仍需确认
-    ]:
-        result = inspect_shell(cmd)
-        assert result.allowed, cmd
-        assert result.needs_confirm, f"expected confirm: {cmd}"
-
-
-def test_bug46_safe_sed_still_passes() -> None:
-    for cmd in [
+        "sed -i d keep.txt",
+        # GNU sed w 写文件
+        "sed 'w out' f",
+        "sed '1w out' f",
+        "sed 's/a/b/w out' f",
+        "sed -n 'w out' f",
+        # 只读替换也需确认（默认策略，可接受）
         "sed 's/foo/bar/' f",
         "sed -n '1,5p' f",
         "sed -E 's/a+/b/' f",
         "sed -e 's/foo/bar/' f",
-        "sed 's/foo bar/baz/' f",  # 引号内空格的安全替换仍放行
+        "sed 's/foo bar/baz/' f",
     ]:
         result = inspect_shell(cmd)
-        assert result.allowed and not result.needs_confirm, cmd
+        assert result.allowed, cmd
+        assert result.needs_confirm, f"expected confirm: {cmd}"
 
 
 # --- BUG-47：make/gmake/mvn/gradle/gradlew 默认需确认 ---
@@ -76,10 +75,19 @@ def test_bug48_curl_wget_write_need_confirm() -> None:
         "curl -of http://example.com",
         "curl -sLo f http://example.com",
         "curl -OJ http://example.com/a",
+        "curl -c cookies.txt http://example.com/",
+        "curl --cookie-jar cookies.txt http://example.com/",
+        "curl -D headers.txt http://example.com/",
+        "curl --dump-header headers.txt http://example.com/",
+        "curl --trace trace.txt http://example.com/",
+        "curl --trace-ascii trace.txt http://example.com/",
+        "curl --stderr err.txt http://example.com/",
         "wget -O f http://example.com/",
         "wget -Of http://example.com",
         "wget --output-document f http://example.com/",
         "wget --output-document=f http://example.com/",
+        "wget --append-output log.txt http://example.com/",
+        "wget -a log.txt http://example.com/",
     ]:
         result = inspect_shell(cmd)
         assert result.allowed, cmd

@@ -342,66 +342,6 @@ def _is_safe_awk(tokens: list[str]) -> bool:
     return True
 
 
-def _sed_script_has_exec(script: str) -> bool:
-    """GNU sed 脚本中的 e/E 可执行外部命令（含 s///e 标志）。"""
-    text = script or ""
-    if not text:
-        return False
-    # 独立 e/E 指令（可带地址：1e、/re/e、$e 等）
-    if re.search(
-        r"(^|[;\n{])\s*(?:\d+|\$|/(?:\\.|[^/])*/)?\s*[eE](?:\s|$)",
-        text,
-    ):
-        return True
-    # s///e：替换结果当作 shell 执行；分隔符可为非空白字符
-    if re.search(
-        r"(^|[;\n{])\s*(?:\d+|\$|/(?:\\.|[^/])*/)?\s*s(.)(?:\\.|(?!\2).)*\2(?:\\.|(?!\2).)*\2[0-9gIpMm]*[eE]",
-        text,
-    ):
-        return True
-    return False
-
-
-def _is_safe_sed(tokens: list[str]) -> bool:
-    """允许只读替换；原地编辑、-f 脚本文件、含 e/E 执行指令的需确认。"""
-    scripts: list[str] = []
-    has_expr = False
-    i = 1
-    while i < len(tokens):
-        t = tokens[i]
-        if t == "-i" or t.startswith("-i") or t in {"--in-place"} or t.startswith("--in-place="):
-            return False
-        # -f / -f- / -fscript / -nf / --file / --file=- ：脚本文件（含 stdin）内容不可见
-        if t in {"-f", "--file"} or t.startswith("-f") or t.startswith("--file="):
-            return False
-        if t.startswith("-") and not t.startswith("--") and t != "-" and "f" in t[1:]:
-            # 短选项粘连含 f：如 -nf、-rf（GNU sed 无 -rf，保守需确认）
-            return False
-        if t in {"-e", "--expression"}:
-            has_expr = True
-            if i + 1 >= len(tokens):
-                return False
-            scripts.append(tokens[i + 1])
-            i += 2
-            continue
-        if t.startswith("--expression="):
-            has_expr = True
-            scripts.append(t.split("=", 1)[1])
-            i += 1
-            continue
-        if t.startswith("-") and t != "-":
-            # -n/-r/-E 等选项（-E 是扩展正则，不是脚本里的 E 指令）
-            i += 1
-            continue
-        # 无 -e/-f 时，第一个非选项参数是脚本
-        if not has_expr and not scripts:
-            scripts.append(t)
-            i += 1
-            continue
-        i += 1
-    return not any(_sed_script_has_exec(s) for s in scripts)
-
-
 def _curl_wget_is_stdout_target(value: str) -> bool:
     return value == "-"
 
@@ -412,22 +352,30 @@ def _is_safe_curl_wget(tokens: list[str]) -> bool:
     wget -O- / -O -（stdout）可放行；curl -O 会按远程名写文件，需确认。
     """
     base = _command_base(tokens[0])
+    # 长选项：写本地文件（cookie jar / dump-header / trace 等）
+    write_long = {
+        "--output",
+        "--remote-name",
+        "--remote-name-all",
+        "--output-document",
+        "--output-file",
+        "--output-dir",
+        "--cookie-jar",
+        "--dump-header",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "--append-output",
+    }
+    # 仅这些允许显式写到 stdout（-）
+    stdout_ok_long = {"--output", "--output-document"}
     i = 1
     while i < len(tokens):
         t = tokens[i]
         if t.startswith("--"):
             name, eq, val = t.partition("=")
-            write_long = {
-                "--output",
-                "--remote-name",
-                "--remote-name-all",
-                "--output-document",
-                "--output-file",
-                "--output-dir",
-            }
             if name in write_long:
-                # 显式写到 stdout 的长选项可放行
-                if name in {"--output", "--output-document"}:
+                if name in stdout_ok_long:
                     if eq and _curl_wget_is_stdout_target(val):
                         i += 1
                         continue
@@ -440,13 +388,19 @@ def _is_safe_curl_wget(tokens: list[str]) -> bool:
         if t == "-" or not t.startswith("-"):
             i += 1
             continue
-        # 短选项簇：-sLo / -of / -OJ / -Of / -O-
+        # 短选项簇：-sLo / -of / -OJ / -Of / -O- / -c / -D / wget -a
         opts = t[1:]
         j = 0
         while j < len(opts):
             c = opts[j]
             if base == "curl" and c == "O":
                 # -O / -OJ：按远程文件名写入本地
+                return False
+            # curl -c/--cookie-jar、-D/--dump-header：写本地文件（可粘连文件名）
+            if base == "curl" and c in {"c", "D"}:
+                return False
+            # wget -a/--append-output：追加写日志文件
+            if base == "wget" and c == "a":
                 return False
             if (base == "curl" and c == "o") or (base == "wget" and c in {"o", "O"}):
                 rest = opts[j + 1 :]
@@ -629,8 +583,9 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
             "tag",
             "help",
         }
+    # sed：脚本可含 e 执行 / w 写文件 / -f 外置脚本等，默认需确认（只读替换一并确认，可接受）
     if base in {"sed"}:
-        return _is_safe_sed(tokens)
+        return False
     if base in {"curl", "wget"}:
         return _is_safe_curl_wget(tokens)
     if base in {"find"}:
