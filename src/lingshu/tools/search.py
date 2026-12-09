@@ -10,6 +10,31 @@ from lingshu.tools.base import ToolContext, ToolRegistry, ToolSpec, err, ok, saf
 _MAX_MATCHES = 500
 
 
+def _inside_workdir(workdir: Path, path: Path) -> bool:
+    """确认 path 解析后仍在 workdir 内；符号链接越界则 False。"""
+    work = workdir.resolve()
+    try:
+        # 对符号链接：先判断 link 本身是否在 workdir，再 resolve 目标
+        if path.is_symlink():
+            try:
+                path.relative_to(work)
+            except ValueError:
+                return False
+        resolved = path.resolve()
+        resolved.relative_to(work)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _is_safe_file(workdir: Path, path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    if not path.is_file():
+        return False
+    return _inside_workdir(workdir, path)
+
+
 def _glob(ctx: ToolContext, args: dict) -> str:
     pattern = str(args.get("pattern") or "").strip()
     if not pattern:
@@ -21,9 +46,14 @@ def _glob(ctx: ToolContext, args: dict) -> str:
 
     files = []
     dirs = []
+    work = ctx.workdir.resolve()
     for path in matches[:_MAX_MATCHES]:
+        if path.is_symlink():
+            continue
+        if not _inside_workdir(work, path):
+            continue
         try:
-            rel = str(path.relative_to(ctx.workdir)).replace("\\", "/")
+            rel = str(path.relative_to(work)).replace("\\", "/")
             if path.is_dir():
                 dirs.append(rel)
             else:
@@ -57,10 +87,19 @@ def _grep(ctx: ToolContext, args: dict) -> str:
     if not base.exists():
         return err(f"路径不存在: {path_arg}")
 
+    work = ctx.workdir.resolve()
     if base.is_file():
+        if base.is_symlink() or not _inside_workdir(work, base):
+            return err(f"路径越出工作目录: {path_arg}")
         files_to_search = [base]
     else:
-        files_to_search = [p for p in base.rglob("*") if p.is_file()]
+        files_to_search = []
+        for p in base.rglob("*"):
+            if p.is_symlink():
+                continue
+            if not _is_safe_file(work, p):
+                continue
+            files_to_search.append(p)
 
     matches: list[dict] = []
     for file_path in files_to_search:
@@ -73,7 +112,7 @@ def _grep(ctx: ToolContext, args: dict) -> str:
         for i, line in enumerate(lines, start=1):
             if regex.search(line):
                 matches.append({
-                    "file": str(file_path.relative_to(ctx.workdir)).replace("\\", "/"),
+                    "file": str(file_path.relative_to(work)).replace("\\", "/"),
                     "line": i,
                     "content": line[:200],
                 })

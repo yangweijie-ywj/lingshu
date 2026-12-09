@@ -65,6 +65,8 @@ class ThreadState:
     agent: Agent | None = None
     events: list[HubEvent] = field(default_factory=list)
     seq: int = 0
+    events_truncated: bool = False
+    truncated_before_id: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     waiters: list[threading.Event] = field(default_factory=list)
 
@@ -85,8 +87,9 @@ class LingshuHub:
         self.threads: dict[str, ThreadState] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._lock = threading.Lock()
-        self._pair_failures = 0
-        self._pair_locked_until = 0.0
+        # 配对失败锁定按来源（如客户端 IP），避免一人输错锁死所有人
+        self._pair_failures: dict[str, int] = {}
+        self._pair_locked_until: dict[str, float] = {}
 
     @property
     def invite(self) -> str:
@@ -106,31 +109,35 @@ class LingshuHub:
                 return True
         return False
 
-    def pair_device(self, invite: str, name: str = "") -> dict[str, Any]:
+    def pair_device(self, invite: str, name: str = "", *, source: str = "unknown") -> dict[str, Any]:
+        key = (source or "unknown").strip() or "unknown"
         with self._lock:
             now = time.time()
-            if now < self._pair_locked_until:
-                wait = int(self._pair_locked_until - now) + 1
+            locked_until = self._pair_locked_until.get(key, 0.0)
+            if now < locked_until:
+                wait = int(locked_until - now) + 1
                 raise PairLockedError(f"邀请码尝试过多，请 {wait} 秒后再试")
         try:
             device = self.pairing.redeem(invite, name)
         except ValueError:
             with self._lock:
-                self._pair_failures += 1
-                if self._pair_failures >= PAIR_FREE_ATTEMPTS:
-                    backoff = min(2 ** (self._pair_failures - PAIR_FREE_ATTEMPTS), PAIR_MAX_BACKOFF)
-                    self._pair_locked_until = time.time() + backoff
+                failures = self._pair_failures.get(key, 0) + 1
+                self._pair_failures[key] = failures
+                if failures >= PAIR_FREE_ATTEMPTS:
+                    backoff = min(2 ** (failures - PAIR_FREE_ATTEMPTS), PAIR_MAX_BACKOFF)
+                    self._pair_locked_until[key] = time.time() + backoff
             raise
         with self._lock:
-            self._pair_failures = 0
-            self._pair_locked_until = 0.0
+            self._pair_failures.pop(key, None)
+            self._pair_locked_until.pop(key, None)
         return {"device_id": device.id, "name": device.name, "token": device.token}
 
     def status(self) -> dict[str, Any]:
         return {
             "brand": "灵枢",
             "workdir": str(self.settings.workdir),
-            "model": "mock" if self.mock else self.settings.model,
+            "model": self.settings.model,
+            "mock": self.mock,
             "base_url": self.settings.base_url,
             "has_api_key": self.mock or self.settings.has_api_key,
             "thread_count": len(self.threads),
@@ -149,7 +156,7 @@ class LingshuHub:
             port=port,
             invite=self.invite,
             workdir=str(self.settings.workdir),
-            model="mock" if self.mock else self.settings.model,
+            model=self.settings.model,
             device_count=len(self.pairing.devices),
             phone_enabled=True,
         )
@@ -197,28 +204,38 @@ class LingshuHub:
         summary["approvals"] = [{"id": a.id, "reason": a.reason} for a in pending]
         return summary
 
-    def events_after(self, tid: str, after: int) -> list[dict[str, Any]] | None:
+    def events_after(self, tid: str, after: int) -> dict[str, Any] | None:
         state = self._get(tid)
         if state is None:
             return None
         with state.lock:
-            return [e.as_dict() for e in state.events if e.id > after]
+            return self._events_payload(state, after)
 
-    def wait_events(self, tid: str, after: int, timeout: float = 25.0) -> list[dict[str, Any]] | None:
+    def wait_events(self, tid: str, after: int, timeout: float = 25.0) -> dict[str, Any] | None:
         state = self._get(tid)
         if state is None:
             return None
         ready = threading.Event()
         with state.lock:
-            fresh = [e.as_dict() for e in state.events if e.id > after]
-            if fresh:
-                return fresh
+            payload = self._events_payload(state, after)
+            if payload["events"]:
+                return payload
             state.waiters.append(ready)
         ready.wait(timeout=timeout)
         with state.lock:
             if ready in state.waiters:
                 state.waiters.remove(ready)
-            return [e.as_dict() for e in state.events if e.id > after]
+            return self._events_payload(state, after)
+
+    @staticmethod
+    def _events_payload(state: ThreadState, after: int) -> dict[str, Any]:
+        events = [e.as_dict() for e in state.events if e.id > after]
+        truncated = bool(state.events_truncated and after < state.truncated_before_id)
+        payload: dict[str, Any] = {"events": events}
+        if truncated:
+            payload["truncated"] = True
+            payload["truncated_before_id"] = state.truncated_before_id
+        return payload
 
     def set_model(self, model: str) -> dict[str, Any]:
         model = model.strip()
@@ -239,7 +256,8 @@ class LingshuHub:
             "token": token,
             "mode": "desktop",
             "workdir": str(self.settings.workdir),
-            "model": "mock" if self.mock else self.settings.model,
+            "model": self.settings.model,
+            "mock": self.mock,
         }
 
     def post_message(self, tid: str, text: str) -> dict[str, Any]:
@@ -327,7 +345,10 @@ class LingshuHub:
             event = HubEvent(id=state.seq, kind=kind, payload=payload)
             state.events.append(event)
             if len(state.events) > 500:
+                dropped = state.events[:-400]
                 state.events = state.events[-400:]
+                state.events_truncated = True
+                state.truncated_before_id = max(state.truncated_before_id, dropped[-1].id if dropped else 0)
             waiters = list(state.waiters)
             state.waiters.clear()
         for waiter in waiters:

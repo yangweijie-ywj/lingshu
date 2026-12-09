@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -118,7 +119,9 @@ fun PairingScreen(
     val context = LocalContext.current
     val activity = context as ComponentActivity
     val repository = remember { LingshuRepository() }
-    val viewModel = remember { PairingViewModel(repository, prefsManager) }
+    val viewModel: PairingViewModel = viewModel(
+        factory = PairingViewModel.Factory(repository, prefsManager)
+    )
     val uiState by viewModel.uiState.collectAsState()
     
     var host by remember { mutableStateOf(prefsManager.host) }
@@ -326,7 +329,9 @@ fun SessionsScreen(
     onLogout: () -> Unit
 ) {
     val repository = remember { LingshuRepository() }
-    val viewModel = remember { SessionsViewModel(repository, prefsManager) }
+    val viewModel: SessionsViewModel = viewModel(
+        factory = SessionsViewModel.Factory(repository, prefsManager)
+    )
     val uiState by viewModel.uiState.collectAsState()
     val status by viewModel.status.collectAsState()
     val modelSwitchState by viewModel.modelSwitchState.collectAsState()
@@ -620,18 +625,32 @@ fun SessionDetailScreen(
     navController: NavController
 ) {
     val repository = remember { LingshuRepository() }
-    val viewModel = remember { SessionDetailViewModel(repository, threadId) }
+    val viewModel: SessionDetailViewModel = viewModel(
+        factory = SessionDetailViewModel.Factory(repository, threadId)
+    )
     val uiState by viewModel.uiState.collectAsState()
     val events by viewModel.events.collectAsState()
     val pendingApprovals by viewModel.pendingApprovals.collectAsState()
+    val sendError by viewModel.sendError.collectAsState()
     
     var messageText by remember { mutableStateOf("") }
+    var pendingClear by remember { mutableStateOf<String?>(null) }
     
     LaunchedEffect(Unit) {
         viewModel.loadDetail()
     }
+
+    LaunchedEffect(sendError, pendingClear) {
+        // 发送失败：恢复输入；成功则保持已清空
+        if (sendError != null && pendingClear != null) {
+            messageText = pendingClear ?: messageText
+            pendingClear = null
+        } else if (sendError == null && pendingClear != null && uiState is DetailUiState.Success) {
+            pendingClear = null
+        }
+    }
     
-    // 显示审批对话框
+    // 显示审批对话框：点外部/返回键保持待审批，不自动拒绝
     pendingApprovals.firstOrNull()?.let { approval ->
         ApprovalDialog(
             approval = approval,
@@ -645,7 +664,11 @@ fun SessionDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        (uiState as? DetailUiState.Success)?.detail?.title ?: "会话详情"
+                        when (val s = uiState) {
+                            is DetailUiState.Success -> s.detail.title
+                            is DetailUiState.Gone -> "会话已失效"
+                            else -> "会话详情"
+                        }
                     )
                 },
                 navigationIcon = {
@@ -656,29 +679,46 @@ fun SessionDetailScreen(
             )
         },
         bottomBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = messageText,
-                    onValueChange = { messageText = it },
-                    placeholder = { Text("输入任务...") },
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                IconButton(
-                    onClick = {
-                        if (messageText.isNotBlank()) {
-                            viewModel.sendMessage(messageText)
-                            messageText = ""
+            if (uiState !is DetailUiState.Gone) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (sendError != null) {
+                        Text(
+                            text = sendError ?: "",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = messageText,
+                            onValueChange = {
+                                messageText = it
+                                if (sendError != null) viewModel.clearSendError()
+                            },
+                            placeholder = { Text("输入任务...") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        IconButton(
+                            onClick = {
+                                if (messageText.isNotBlank()) {
+                                    val toSend = messageText
+                                    pendingClear = toSend
+                                    messageText = ""
+                                    viewModel.sendMessage(toSend)
+                                }
+                            },
+                            enabled = messageText.isNotBlank()
+                        ) {
+                            Icon(Icons.Default.Send, "发送")
                         }
-                    },
-                    enabled = messageText.isNotBlank()
-                ) {
-                    Icon(Icons.Default.Send, "发送")
+                    }
                 }
             }
         }
@@ -726,6 +766,26 @@ fun SessionDetailScreen(
                     }
                 }
             }
+            is DetailUiState.Gone -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            state.message,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = { navController.navigateUp() }) {
+                            Text("返回列表")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -764,7 +824,7 @@ fun ApprovalDialog(
     onReject: () -> Unit
 ) {
     AlertDialog(
-        onDismissRequest = onReject,
+        onDismissRequest = { /* 保持待审批，点外部/返回键不等于拒绝 */ },
         icon = { Icon(Icons.Default.Warning, "警告") },
         title = { Text("需要批准") },
         text = {

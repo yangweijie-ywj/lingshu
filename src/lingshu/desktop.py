@@ -44,15 +44,20 @@ def run_desktop(
     from lingshu.serve import create_server
 
     httpd = create_server(hub, host=host, port=port)
+    actual_port = httpd.server_address[1]
+    httpd.listen_port = actual_port
     display = local_ipv4() if host in {"0.0.0.0", "::"} else host
-    ui_url = f"http://127.0.0.1:{port}/app/"
+    ui_url = f"http://127.0.0.1:{actual_port}/app/"
+    model_label = hub.settings.model
+    if hub.mock:
+        model_label = f"{model_label}（mock）"
 
     print("灵枢电脑端已启动（Windows 桌面 App 第一版）")
     print(f"  界面地址    {ui_url}")
-    print(f"  局域网地址  {display}:{port}")
+    print(f"  局域网地址  {display}:{actual_port}")
     print(f"  邀请码      {hub.invite}")
     print(f"  工作目录    {hub.settings.workdir}")
-    print(f"  模型        {'mock' if hub.mock else hub.settings.model}")
+    print(f"  模型        {model_label}")
     print("手机可扫界面「手机遥控」中的二维码配对；USB 时另开窗口运行 lingshu phone-link。")
     print("按 Ctrl+C 停止。")
 

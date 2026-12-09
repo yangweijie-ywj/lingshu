@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from lingshu.accounts import AccountError, AccountStore, LoginLockedError, User
@@ -48,9 +48,9 @@ class LoginIn(BaseModel):
 
 
 class ModelConfigIn(BaseModel):
-    api_key: str = Field(min_length=1, max_length=512)
-    base_url: str = Field(default="", max_length=200)
-    model: str = Field(default="", max_length=100)
+    api_key: str | None = Field(default=None, max_length=512)
+    base_url: str | None = Field(default=None, max_length=200)
+    model: str | None = Field(default=None, max_length=100)
 
 
 class TaskIn(BaseModel):
@@ -86,16 +86,29 @@ def _valid_repo(repo: str) -> bool:
 
 
 def _git_env(token: str) -> dict[str, str]:
-    """让 git 通过 HTTPS 使用 token，且不把 token 写进 URL 或磁盘配置。"""
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    return {
+    """让 git 通过 HTTPS 使用 token，且不把 token 写进 URL 或磁盘配置。
+
+    空 token 时不加认证头，避免发出无效 Basic 头。
+    """
+    env: dict[str, str] = {
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "2",
-        "GIT_CONFIG_KEY_0": "http.extraheader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
-        "GIT_CONFIG_KEY_1": "credential.helper",
-        "GIT_CONFIG_VALUE_1": "",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "",
     }
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env.update(
+            {
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": "http.extraheader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+                "GIT_CONFIG_KEY_1": "credential.helper",
+                "GIT_CONFIG_VALUE_1": "",
+            }
+        )
+    else:
+        env["GIT_CONFIG_COUNT"] = "1"
+    return env
 
 
 def _git(argv: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: float = 180.0) -> str:
@@ -235,12 +248,25 @@ class TaskRunner:
 
     def _prepare_repo(self, task: TaskState) -> Path:
         """克隆到该任务的专属目录并切出任务分支。目录名只用服务端生成的 ID。"""
-        link = self.accounts.github(task.user_id)
-        if link is None and not self.mock:
-            raise ValueError("请先在设置中授权 GitHub")
-        token = link["token"] if link else ""
         workdir = self.root / task.user_id / "repos" / task.id
         workdir.parent.mkdir(parents=True, exist_ok=True)
+        if self.mock:
+            # mock：不访问 GitHub，本地建空仓库即可
+            self._push(task, "git", {"step": "clone", "repo": task.repo, "mock": True})
+            workdir.mkdir(parents=True, exist_ok=True)
+            if not (workdir / ".git").exists():
+                _git(["init", "-q"], workdir)
+                (workdir / "README.md").write_text(f"# {task.repo}\n", encoding="utf-8")
+                _git(["add", "README.md"], workdir)
+                _git(["commit", "-q", "-m", "mock init"], workdir)
+            branch = task.branch
+            _git(["checkout", "-q", "-b", branch], workdir)
+            return workdir
+
+        link = self.accounts.github(task.user_id)
+        if link is None:
+            raise ValueError("请先在设置中授权 GitHub")
+        token = link["token"]
         url = f"https://github.com/{task.repo}.git"
         self._push(task, "git", {"step": "clone", "repo": task.repo})
         _git(["clone", "--depth", "1", url, str(workdir)], workdir.parent, env=_git_env(token))
@@ -321,13 +347,21 @@ def create_app(
         user = accounts.register(body.email, body.password)
         return {"token": accounts.issue_token(user.id), "user": user.as_dict()}
 
-    async def _login(body: LoginIn) -> dict[str, Any]:
-        user = accounts.login(body.email, body.password)
+    def _client_source(request: Request) -> str:
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+        if request.client and request.client.host:
+            return request.client.host
+        return "unknown"
+
+    async def _login(body: LoginIn, request: Request) -> dict[str, Any]:
+        user = accounts.login(body.email, body.password, source=_client_source(request))
         return {"token": accounts.issue_token(user.id), "user": user.as_dict()}
 
     @app.post("/api/auth/login")
-    async def login(body: LoginIn) -> dict[str, Any]:
-        return await _login(body)
+    async def login(body: LoginIn, request: Request) -> dict[str, Any]:
+        return await _login(body, request)
 
     @app.get("/api/me")
     async def me(user: User = Depends(current_user)) -> dict[str, Any]:
@@ -339,7 +373,17 @@ def create_app(
 
     @app.put("/api/model-config")
     async def set_config(body: ModelConfigIn, user: User = Depends(current_user)) -> dict[str, Any]:
-        return accounts.set_model_config(user.id, api_key=body.api_key, base_url=body.base_url, model=body.model).as_dict()
+        # 部分更新：仅传入的字段生效；省略的字段保留原值
+        kwargs: dict[str, Any] = {}
+        if body.api_key is not None:
+            if not body.api_key.strip():
+                raise HTTPException(status_code=400, detail="API Key 不能为空")
+            kwargs["api_key"] = body.api_key
+        if body.base_url is not None:
+            kwargs["base_url"] = body.base_url
+        if body.model is not None:
+            kwargs["model"] = body.model
+        return accounts.set_model_config(user.id, **kwargs).as_dict()
 
     @app.post("/api/tasks")
     async def create_task(body: TaskIn, user: User = Depends(current_user)) -> dict[str, Any]:
@@ -392,13 +436,24 @@ def create_app(
     async def github_callback(code: str = "", state: str = "", error: str = "") -> Any:
         user_id = states.consume(state)
         if error or not code or user_id is None:
-            return RedirectResponse("/github-failed.html", status_code=302)
+            return HTMLResponse(
+                "<!doctype html><meta charset=utf-8><title>GitHub 授权失败</title>"
+                "<h1>GitHub 授权失败</h1><p>请关闭本页，回到灵枢设置重试。</p>",
+                status_code=400,
+            )
         try:
-            token, login = exchange_code(github_app, code)
-        except GitHubError:
-            return RedirectResponse("/github-failed.html", status_code=302)
-        accounts.link_github(user_id, token=token, login=login)
-        return RedirectResponse("/github-ok.html", status_code=302)
+            token, login_name = exchange_code(github_app, code)
+        except GitHubError as exc:
+            return HTMLResponse(
+                "<!doctype html><meta charset=utf-8><title>GitHub 授权失败</title>"
+                f"<h1>GitHub 授权失败</h1><p>{exc}</p><p>请关闭本页重试。</p>",
+                status_code=400,
+            )
+        accounts.link_github(user_id, token=token, login=login_name)
+        return HTMLResponse(
+            "<!doctype html><meta charset=utf-8><title>GitHub 授权成功</title>"
+            f"<h1>GitHub 授权成功</h1><p>已关联账号 {login_name}。可以关闭本页。</p>"
+        )
 
     @app.get("/api/github/repos")
     async def github_repos(user: User = Depends(current_user)) -> dict[str, Any]:

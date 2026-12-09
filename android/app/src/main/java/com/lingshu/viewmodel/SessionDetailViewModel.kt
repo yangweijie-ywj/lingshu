@@ -1,11 +1,13 @@
 package com.lingshu.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lingshu.api.ApprovalInfo
 import com.lingshu.api.ThreadDetail
 import com.lingshu.api.ThreadEvent
 import com.lingshu.repository.LingshuRepository
+import com.lingshu.repository.SessionGoneException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -22,50 +24,67 @@ class SessionDetailViewModel(
     
     private val _pendingApprovals = MutableStateFlow<List<ApprovalInfo>>(emptyList())
     val pendingApprovals: StateFlow<List<ApprovalInfo>> = _pendingApprovals
+
+    private val _sendError = MutableStateFlow<String?>(null)
+    val sendError: StateFlow<String?> = _sendError
+
+    private val _sessionGone = MutableStateFlow(false)
+    val sessionGone: StateFlow<Boolean> = _sessionGone
     
     private var isObservingEvents = false
     
     fun loadDetail() {
         viewModelScope.launch {
-            _uiState.value = DetailUiState.Loading
+            // 仅首次进入时整页 Loading；发送失败后刷新不要整页替换
+            if (_uiState.value !is DetailUiState.Success) {
+                _uiState.value = DetailUiState.Loading
+            }
             
             val result = repository.getThread(threadId)
             result.onSuccess { detail ->
                 _events.value = detail.events
                 _pendingApprovals.value = detail.approvals
                 _uiState.value = DetailUiState.Success(detail)
+                _sessionGone.value = false
                 
-                // 开始长轮询
                 if (!isObservingEvents) {
                     startObservingEvents()
                 }
             }.onFailure { error ->
-                _uiState.value = DetailUiState.Error(
-                    error.message ?: "加载失败"
-                )
+                val message = error.message ?: "加载失败"
+                if (message.contains("不存在") || message.contains("HTTP 404")) {
+                    _sessionGone.value = true
+                    _uiState.value = DetailUiState.Gone(message.ifBlank { "会话不存在或电脑端已重启，请返回列表" })
+                } else if (_uiState.value !is DetailUiState.Success) {
+                    _uiState.value = DetailUiState.Error(message)
+                } else {
+                    _sendError.value = message
+                }
             }
         }
     }
     
     fun sendMessage(text: String) {
         viewModelScope.launch {
+            _sendError.value = null
             val result = repository.postMessage(threadId, text)
             result.onSuccess {
-                // 消息发送成功，重新加载详情
                 loadDetail()
             }.onFailure { error ->
-                _uiState.value = DetailUiState.Error(
-                    error.message ?: "发送失败"
-                )
+                // 保留页面与输入，只显示错误
+                _sendError.value = error.message ?: "发送失败"
             }
         }
+    }
+
+    fun clearSendError() {
+        _sendError.value = null
     }
     
     fun resolveApproval(approvalId: String, allow: Boolean) {
         viewModelScope.launch {
             val result = repository.resolveApproval(approvalId, allow)
             result.onSuccess {
-                // 移除已响应的审批
                 _pendingApprovals.value = _pendingApprovals.value.filter { 
                     it.id != approvalId 
                 }
@@ -76,41 +95,56 @@ class SessionDetailViewModel(
     private fun startObservingEvents() {
         isObservingEvents = true
         viewModelScope.launch {
-            repository.observeEvents(threadId)
-                .catch { error ->
-                    // 长轮询错误，不影响 UI
-                }
-                .collect { newEvents ->
-                    // 追加新事件
-                    val currentEvents = _events.value
-                    val allEvents = (currentEvents + newEvents).distinctBy { it.id }
-                    _events.value = allEvents.sortedBy { it.id }
-                    
-                    // 检查是否有新的审批请求
-                    newEvents.forEach { event ->
-                        if (event.kind == "approval") {
-                            val approvalId = (event.payload["id"] as? String) ?: return@forEach
-                            val reason = (event.payload["reason"] as? String) ?: "需要批准"
-                            val existing = _pendingApprovals.value.find { it.id == approvalId }
-                            if (existing == null) {
-                                _pendingApprovals.value = _pendingApprovals.value + ApprovalInfo(approvalId, reason)
-                            }
-                        } else if (event.kind == "approval_resolved") {
-                            val approvalId = (event.payload["id"] as? String) ?: return@forEach
-                            _pendingApprovals.value = _pendingApprovals.value.filter { it.id != approvalId }
+            try {
+                repository.observeEvents(threadId)
+                    .catch { error ->
+                        if (error is SessionGoneException) {
+                            _sessionGone.value = true
+                            _uiState.value = DetailUiState.Gone(error.message ?: "会话已失效")
                         }
                     }
-                    
-                    // 更新状态
-                    val current = (_uiState.value as? DetailUiState.Success)?.detail
-                    if (current != null) {
-                        val updated = current.copy(
-                            events = allEvents,
-                            approvals = _pendingApprovals.value
-                        )
-                        _uiState.value = DetailUiState.Success(updated)
+                    .collect { newEvents ->
+                        val currentEvents = _events.value
+                        val allEvents = (currentEvents + newEvents).distinctBy { it.id }
+                        _events.value = allEvents.sortedBy { it.id }
+                        
+                        newEvents.forEach { event ->
+                            if (event.kind == "approval") {
+                                val approvalId = (event.payload["id"] as? String) ?: return@forEach
+                                val reason = (event.payload["reason"] as? String) ?: "需要批准"
+                                val existing = _pendingApprovals.value.find { it.id == approvalId }
+                                if (existing == null) {
+                                    _pendingApprovals.value = _pendingApprovals.value + ApprovalInfo(approvalId, reason)
+                                }
+                            } else if (event.kind == "approval_resolved") {
+                                val approvalId = (event.payload["id"] as? String) ?: return@forEach
+                                _pendingApprovals.value = _pendingApprovals.value.filter { it.id != approvalId }
+                            }
+                        }
+                        
+                        val current = (_uiState.value as? DetailUiState.Success)?.detail
+                        if (current != null) {
+                            val updated = current.copy(
+                                events = allEvents,
+                                approvals = _pendingApprovals.value
+                            )
+                            _uiState.value = DetailUiState.Success(updated)
+                        }
                     }
-                }
+            } catch (e: SessionGoneException) {
+                _sessionGone.value = true
+                _uiState.value = DetailUiState.Gone(e.message ?: "会话已失效")
+            }
+        }
+    }
+
+    class Factory(
+        private val repository: LingshuRepository,
+        private val threadId: String
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return SessionDetailViewModel(repository, threadId) as T
         }
     }
 }
@@ -119,4 +153,5 @@ sealed class DetailUiState {
     object Loading : DetailUiState()
     data class Success(val detail: ThreadDetail) : DetailUiState()
     data class Error(val message: String) : DetailUiState()
+    data class Gone(val message: String) : DetailUiState()
 }

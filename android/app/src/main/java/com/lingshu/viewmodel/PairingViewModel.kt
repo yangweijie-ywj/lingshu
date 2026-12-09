@@ -1,6 +1,7 @@
 package com.lingshu.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lingshu.api.ApiClient
 import com.lingshu.data.PreferencesManager
@@ -18,7 +19,6 @@ class PairingViewModel(
     val uiState: StateFlow<PairingUiState> = _uiState
     
     init {
-        // 恢复保存的配置
         if (prefsManager.isPaired) {
             ApiClient.setBaseUrl(prefsManager.host, prefsManager.port)
             ApiClient.setToken(prefsManager.deviceToken)
@@ -48,14 +48,12 @@ class PairingViewModel(
             )
             
             result.onSuccess { response ->
-                // 保存配对信息
                 prefsManager.host = host.trim()
                 prefsManager.port = portInt
                 prefsManager.deviceToken = response.token
                 prefsManager.deviceId = response.deviceId
                 prefsManager.deviceName = response.name
                 
-                // 更新 API 客户端
                 ApiClient.setBaseUrl(host.trim(), portInt)
                 ApiClient.setToken(response.token)
                 
@@ -72,6 +70,16 @@ class PairingViewModel(
         prefsManager.clearPairing()
         ApiClient.setToken(null)
         _uiState.value = PairingUiState.Idle
+    }
+
+    class Factory(
+        private val repository: LingshuRepository,
+        private val prefsManager: PreferencesManager
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return PairingViewModel(repository, prefsManager) as T
+        }
     }
 }
 

@@ -87,3 +87,43 @@ def test_glob():
         assert data["ok"] is True
         assert "a.py" in data["files"]
         assert "b.txt" not in data["files"]
+
+
+def test_grep_skips_symlink_outside_workdir():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        workdir = Path(tmpdir) / "work"
+        outside = Path(tmpdir) / "outside"
+        workdir.mkdir()
+        outside.mkdir()
+        secret = outside / "secret.txt"
+        secret.write_text("leak-token-abc\n", encoding="utf-8")
+        link = workdir / "link_out"
+        link.symlink_to(outside)
+
+        ctx = ToolContext(workdir=workdir)
+        registry = build_registry()
+        result = registry.execute(ctx, "grep", {"pattern": "leak-token", "path": "."})
+        data = json.loads(result)
+        assert data["ok"] is True
+        assert data["total"] == 0
+
+
+def test_glob_skips_symlink_outside_workdir():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        workdir = Path(tmpdir) / "work"
+        outside = Path(tmpdir) / "outside"
+        workdir.mkdir()
+        outside.mkdir()
+        (outside / "ext.py").write_text("", encoding="utf-8")
+        (workdir / "ok.py").write_text("", encoding="utf-8")
+        (workdir / "ext_link").symlink_to(outside)
+
+        ctx = ToolContext(workdir=workdir)
+        registry = build_registry()
+        result = registry.execute(ctx, "glob", {"pattern": "**/*"})
+        data = json.loads(result)
+        assert data["ok"] is True
+        assert "ok.py" in data["files"]
+        assert "ext_link" not in data["files"]
+        assert "ext_link" not in data["directories"]
+        assert not any("ext.py" in f for f in data["files"])

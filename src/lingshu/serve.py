@@ -94,12 +94,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/v1/threads/") and path.endswith("/events"):
             tid = path.split("/")[3]
-            after = int((qs.get("after") or ["0"])[0] or 0)
-            events = hub.wait_events(tid, after)
-            if events is None:
+            raw_after = (qs.get("after") or ["0"])[0]
+            try:
+                after = int(raw_after or 0)
+            except (TypeError, ValueError):
+                self._json(400, {"error": "after 必须是整数"})
+                return
+            payload = hub.wait_events(tid, after)
+            if payload is None:
                 self._json(404, {"error": "会话不存在"})
                 return
-            self._json(200, {"events": events})
+            self._json(200, payload)
             return
         if path.startswith("/v1/threads/"):
             tid = path.split("/")[3]
@@ -124,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 invite = str(body.get("invite") or body.get("code") or "")
                 name = str(body.get("name") or "")
-                self._json(201, hub.pair_device(invite, name), auth=False)
+                source = self.client_address[0] if self.client_address else "unknown"
+                self._json(201, hub.pair_device(invite, name, source=source), auth=False)
             except PairLockedError as exc:
                 self._json(429, {"error": str(exc)}, auth=False)
             except ValueError as exc:
@@ -144,7 +150,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/v1/approvals/"):
                 aid = path.split("/")[3]
-                allow = bool(body.get("allow", True))
+                if "allow" not in body:
+                    self._json(400, {"error": "缺少 allow 字段（必须是 JSON 布尔）"})
+                    return
+                allow = body["allow"]
+                if not isinstance(allow, bool):
+                    self._json(400, {"error": "allow 必须是 JSON 布尔 true/false"})
+                    return
                 self._json(200, hub.resolve_approval(aid, allow))
                 return
         except KeyError:
@@ -167,10 +179,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/v1/settings":
             try:
-                if "model" in body and str(body.get("model") or "").strip():
-                    self.server.hub.set_model(str(body.get("model") or ""))
-                if "workdir" in body and str(body.get("workdir") or "").strip():
-                    self.server.hub.set_workdir(str(body.get("workdir") or ""))
+                if "model" in body:
+                    model = body.get("model")
+                    if not isinstance(model, str):
+                        self._json(400, {"error": "model 必须是字符串"})
+                        return
+                    if model.strip():
+                        self.server.hub.set_model(model)
+                if "workdir" in body:
+                    workdir = body.get("workdir")
+                    if not isinstance(workdir, str):
+                        self._json(400, {"error": "workdir 必须是字符串"})
+                        return
+                    if workdir.strip():
+                        self.server.hub.set_workdir(workdir)
                 self._json(200, self.server.hub.status())
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
@@ -260,16 +282,21 @@ def create_server(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) 
 
 def serve_forever(hub: LingshuHub, *, host: str = "0.0.0.0", port: int = 17820) -> None:
     httpd = create_server(hub, host=host, port=port)
+    actual_port = httpd.server_address[1]
+    httpd.listen_port = actual_port
     display = local_ipv4() if host in {"0.0.0.0", "::"} else host
+    model_label = hub.settings.model
+    if hub.mock:
+        model_label = f"{model_label}（mock）"
     print("灵枢同伴服务已启动（免注册：邀请码配对，每台手机独立口令）")
-    print(f"  电脑地址    {display}:{port}")
+    print(f"  电脑地址    {display}:{actual_port}")
     print(f"  邀请码      {hub.invite}")
     print(f"  已配对手机  {len(hub.pairing.devices)} 台")
     print(f"  工作目录    {hub.settings.workdir}")
-    print(f"  模型        {'mock' if hub.mock else hub.settings.model}")
-    print(f"  桌面界面    http://127.0.0.1:{port}/app/")
+    print(f"  模型        {model_label}")
+    print(f"  桌面界面    http://127.0.0.1:{actual_port}/app/")
     print("办公室网往往隔离设备。插着 USB 时另开一个窗口运行：  lingshu phone-link")
-    print("App 里扫码或填 127.0.0.1 / 17820 / 邀请码。多人使用：把邀请码给对方，各自配对即可。")
+    print(f"App 里扫码或填 127.0.0.1 / {actual_port} / 邀请码。多人使用：把邀请码给对方，各自配对即可。")
     print("按 Ctrl+C 停止。")
     try:
         httpd.serve_forever()

@@ -15,6 +15,19 @@ def test_deny_dangerous():
     assert not result.allowed
 
 
+def test_deny_root_rm_variants():
+    for cmd in [
+        "rm -r -f /",
+        "rm -f -r /",
+        "rm --recursive --force /",
+        "rm --force --recursive /",
+        "rm -rf /*",
+    ]:
+        result = inspect_shell(cmd)
+        assert not result.allowed, cmd
+        assert "拒绝" in result.reason
+
+
 def test_confirm_destructive():
     result = inspect_shell("rm foo.txt")
     assert result.allowed
@@ -25,11 +38,40 @@ def test_confirm_destructive():
     assert result.needs_confirm
 
 
+def test_confirm_equivalent_delete_clear():
+    cases = [
+        "find . -name '*.tmp' -delete",
+        "python -c 'import shutil; shutil.rmtree(\"build\")'",
+        "python3 -c \"import shutil; shutil.rmtree('out')\"",
+        "> secrets.txt",
+        "echo > wiped.log",
+        "truncate -s 0 data.bin",
+        "git restore --staged file.py",
+        "git restore file.py",
+    ]
+    for cmd in cases:
+        result = inspect_shell(cmd)
+        assert result.allowed, cmd
+        assert result.needs_confirm, cmd
+
+
 def test_allow_safe():
     result = inspect_shell("ls -la")
     assert result.allowed
     assert not result.needs_confirm
 
     result = inspect_shell("python -m pytest")
+    assert result.allowed
+    assert not result.needs_confirm
+
+    result = inspect_shell("find . -name '*.py'")
+    assert result.allowed
+    assert not result.needs_confirm
+
+    result = inspect_shell("cat README.md")
+    assert result.allowed
+    assert not result.needs_confirm
+
+    result = inspect_shell("echo hello >/dev/null")
     assert result.allowed
     assert not result.needs_confirm

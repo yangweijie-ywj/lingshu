@@ -17,6 +17,20 @@ def test_redact_bearer():
     assert "***" in redacted
 
 
+def test_redact_ghp_token():
+    text = "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    redacted = redact_text(text)
+    assert "ghp_" not in redacted
+    assert "***" in redacted
+
+
+def test_redact_url_password():
+    text = "clone https://user:s3cret-pass@github.com/org/repo.git"
+    redacted = redact_text(text)
+    assert "s3cret-pass" not in redacted
+    assert "https://user:***@github.com/org/repo.git" in redacted
+
+
 def test_redact_tool_output_env_file():
     output = '{"ok": true, "content": "API_KEY=secret123"}'
     redacted = redact_tool_output(".env", output)
@@ -28,3 +42,10 @@ def test_redact_tool_output_normal_file():
     output = '{"ok": true, "content": "hello world"}'
     redacted = redact_tool_output("foo.txt", output)
     assert "hello world" in redacted
+
+
+def test_redact_does_not_blanket_filename_with_key():
+    output = '{"ok": true, "content": "def keyboard():\\n    return 1\\n"}'
+    redacted = redact_tool_output("keyboard.py", output)
+    assert "keyboard" in redacted
+    assert "已脱敏" not in redacted

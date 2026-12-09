@@ -6,10 +6,17 @@ import re
 from dataclasses import dataclass
 
 _DENY = [
+    # rm -rf / 及短选项组合
     re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\*|$)", re.I),
     re.compile(r"rm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|\*|$)", re.I),
     re.compile(r"rm\s+-rf\s+/", re.I),
     re.compile(r"rm\s+-rf\s+/\*", re.I),
+    # 拆开写法和长选项：rm -r -f /、rm --recursive --force /
+    re.compile(r"rm\s+(-[rf]+\s+)+(/|\*|/\*)", re.I),
+    re.compile(
+        r"rm\s+(?:(?:-[rf]+|--recursive|--force|--no-preserve-root)\s+)+(/|\*|/\*)",
+        re.I,
+    ),
     re.compile(r"rm\s+--no-preserve-root", re.I),
     re.compile(r"mkfs(\.\w+)?\b", re.I),
     re.compile(r"\bformat\s+[a-z]:", re.I),
@@ -40,11 +47,20 @@ _CONFIRM = [
     re.compile(r"\bdel\b", re.I),
     re.compile(r"\berase\b", re.I),
     re.compile(r"remove-item\b", re.I),
+    # find -delete
+    re.compile(r"\bfind\b.+\s-delete\b", re.I),
+    # python shutil.rmtree（含 -c 一行脚本）
+    re.compile(r"\b(python3?|py)\b.*\bshutil\.rmtree\b", re.I),
+    re.compile(r"\brmtree\s*\(", re.I),
+    # shell 重定向写/清空文件：cmd > file（排除 >> 追加、2>&1、>/dev/null）
+    re.compile(r"(^|[\s;|&])>\s*(?!>|/dev/null\b|&)[^\s|&;]+", re.I),
+    re.compile(r"\btruncate\s+(-s|--size)\s*0\b", re.I),
     re.compile(r"git\s+reset\s+--hard", re.I),
     re.compile(r"git\s+clean\b", re.I),
+    re.compile(r"git\s+restore\b", re.I),
+    re.compile(r"git\s+checkout\s+--\s", re.I),
     re.compile(r"git\s+push\s+.*--force", re.I),
     re.compile(r"git\s+push\s+-f\b", re.I),
-    re.compile(r"git\s+checkout\s+--\s", re.I),
     re.compile(r"\bdrop\s+(table|database|schema)\b", re.I),
     re.compile(r"\btruncate\s+table\b", re.I),
     re.compile(r"\bdelete\s+from\b", re.I),

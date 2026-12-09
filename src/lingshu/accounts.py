@@ -133,6 +133,7 @@ class AccountStore:
         self._hasher = PasswordHasher()
         self._aes = AESGCM(hashlib.sha256(secret).digest())
         self._jwt_key = hashlib.sha256(b"jwt:" + secret).hexdigest()
+        # 登录锁定按「来源 + 邮箱」，避免仅按邮箱被用来锁死正常用户
         self._failures: dict[str, int] = {}
         self._locked_until: dict[str, float] = {}
 
@@ -158,10 +159,12 @@ class AccountStore:
                 raise AccountError("该邮箱已注册") from exc
         return user
 
-    def login(self, email: str, password: str) -> User:
+    def login(self, email: str, password: str, *, source: str = "unknown") -> User:
         email = (email or "").strip().lower()
+        src = (source or "unknown").strip() or "unknown"
+        lock_key = f"{src}|{email}"
         with self._lock:
-            until = self._locked_until.get(email, 0.0)
+            until = self._locked_until.get(lock_key, 0.0)
             if time.time() < until:
                 raise LoginLockedError(f"登录失败次数过多，请 {int(until - time.time()) + 1} 秒后再试")
             row = self._db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
@@ -172,15 +175,15 @@ class AccountStore:
                 pass
             else:
                 with self._lock:
-                    self._failures.pop(email, None)
-                    self._locked_until.pop(email, None)
+                    self._failures.pop(lock_key, None)
+                    self._locked_until.pop(lock_key, None)
                 return User(id=row["id"], email=row["email"])
         with self._lock:
-            count = self._failures.get(email, 0) + 1
-            self._failures[email] = count
+            count = self._failures.get(lock_key, 0) + 1
+            self._failures[lock_key] = count
             if count >= LOGIN_FREE_ATTEMPTS:
                 backoff = LOGIN_BACKOFF * min(2 ** (count - LOGIN_FREE_ATTEMPTS), 16)
-                self._locked_until[email] = time.time() + backoff
+                self._locked_until[lock_key] = time.time() + backoff
                 raise LoginLockedError(f"登录失败次数过多，请 {int(backoff)} 秒后再试")
         raise AccountError("邮箱或密码错误")
 
@@ -200,25 +203,59 @@ class AccountStore:
             return None
         return User(id=row["id"], email=row["email"])
 
-    def set_model_config(self, user_id: str, *, api_key: str, base_url: str, model: str) -> ModelConfig:
-        api_key = api_key.strip()
-        if not api_key:
-            raise AccountError("API Key 不能为空")
-        if len(api_key) > 512:
-            raise AccountError("API Key 过长")
-        base_url = _validate_base_url(base_url)
-        model = (model or "").strip() or DEFAULT_MODEL
-        nonce = secrets.token_bytes(12)
-        blob = nonce + self._aes.encrypt(nonce, api_key.encode("utf-8"), user_id.encode("utf-8"))
+    def set_model_config(
+        self,
+        user_id: str,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> ModelConfig:
+        """部分更新模型配置：省略的字段保留原值。首次配置必须提供 api_key。"""
+        existing = self._key_row(user_id)
+        if api_key is None:
+            if existing is None:
+                raise AccountError("API Key 不能为空")
+            key_value = self._decrypt(user_id, existing["api_key_enc"])
+            update_key = False
+        else:
+            key_value = api_key.strip()
+            if not key_value:
+                raise AccountError("API Key 不能为空")
+            if len(key_value) > 512:
+                raise AccountError("API Key 过长")
+            update_key = True
+
+        if base_url is None:
+            resolved_base = existing["base_url"] if existing is not None else DEFAULT_BASE_URL
+        else:
+            resolved_base = _validate_base_url(base_url)
+
+        if model is None:
+            resolved_model = existing["model"] if existing is not None else DEFAULT_MODEL
+        else:
+            resolved_model = (model or "").strip() or DEFAULT_MODEL
+
+        if update_key:
+            nonce = secrets.token_bytes(12)
+            blob = nonce + self._aes.encrypt(nonce, key_value.encode("utf-8"), user_id.encode("utf-8"))
+        else:
+            blob = existing["api_key_enc"]
+
         with self._lock:
             self._db.execute(
                 "INSERT INTO user_keys (user_id, api_key_enc, base_url, model, created_at) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(user_id) DO UPDATE SET api_key_enc = excluded.api_key_enc, "
                 "base_url = excluded.base_url, model = excluded.model, created_at = excluded.created_at",
-                (user_id, blob, base_url, model, time.time()),
+                (user_id, blob, resolved_base, resolved_model, time.time()),
             )
             self._db.commit()
-        return ModelConfig(base_url=base_url, model=model, has_key=True, masked_key=_mask(api_key))
+        return ModelConfig(
+            base_url=resolved_base,
+            model=resolved_model,
+            has_key=True,
+            masked_key=_mask(key_value),
+        )
 
     def get_model_config(self, user_id: str) -> ModelConfig:
         row = self._key_row(user_id)

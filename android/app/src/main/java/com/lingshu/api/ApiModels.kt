@@ -20,6 +20,7 @@ data class StatusResponse(
     val brand: String,
     val workdir: String,
     val model: String,
+    val mock: Boolean = false,
     @SerializedName("base_url") val baseUrl: String,
     @SerializedName("has_api_key") val hasApiKey: Boolean,
     @SerializedName("thread_count") val threadCount: Int,
@@ -61,7 +62,9 @@ data class ThreadEvent(
 
 // 事件响应
 data class EventsResponse(
-    val events: List<ThreadEvent>
+    val events: List<ThreadEvent>,
+    val truncated: Boolean = false,
+    @SerializedName("truncated_before_id") val truncatedBeforeId: Int = 0
 )
 
 // 会话详情

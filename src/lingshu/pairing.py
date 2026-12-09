@@ -87,7 +87,18 @@ class PairingStore:
             "desktop_token": self.desktop_token,
             "devices": [d.as_dict() for d in self.devices],
         }
-        self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 明文含 token：先写临时文件再替换，并收紧权限为 600
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
+        tmp.replace(self.path)
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
 
     def ensure_desktop_token(self) -> str:
         """本机桌面 App 使用的持久口令（不经过邀请码配对）。"""
