@@ -294,8 +294,14 @@ class Handler(BaseHTTPRequestHandler):
                 return False, "跨源请求被拒绝"
             if oh not in _LOCAL_HOSTS and oh != "localhost":
                 return False, "跨源请求被拒绝"
-            # Origin 端口必须与本服务一致（同机不同端口视为跨源）
+            # Origin 端口必须与本服务一致；无端口时按协议默认端口（http=80 / https=443）
             op = parsed.port
+            if op is None:
+                scheme = (parsed.scheme or "").lower()
+                if scheme == "https":
+                    op = 443
+                elif scheme == "http":
+                    op = 80
             if op is not None and op != self.server.listen_port:
                 return False, "跨源请求被拒绝"
         site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()

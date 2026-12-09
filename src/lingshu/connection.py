@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 
 
 SCHEME = "lingshu"
 PAIR_PATH = "pair"
+DEFAULT_PORT = 17820
 
 
 def build_pair_uri(*, host: str, port: int, invite: str) -> str:
@@ -25,6 +26,61 @@ def build_pair_uri(*, host: str, port: int, invite: str) -> str:
     return f"{SCHEME}://{PAIR_PATH}?{query}"
 
 
+def _decode_component(value: str) -> str:
+    """百分号解码；非法编码抛 ValueError（与安卓 PairUri 对齐）。"""
+    i = 0
+    while i < len(value):
+        if value[i] == "%":
+            hexpart = value[i + 1 : i + 3]
+            if len(hexpart) < 2 or any(c not in "0123456789abcdefABCDEF" for c in hexpart):
+                raise ValueError("配对内容编码无效")
+            i += 3
+        else:
+            i += 1
+    return unquote(value, encoding="utf-8", errors="strict")
+
+
+def _parse_query(query: str) -> dict[str, str]:
+    """解析 query；非法百分号编码的参数整段跳过（与安卓对齐）。"""
+    out: dict[str, str] = {}
+    if not query:
+        return out
+    for part in query.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            key, _, value = part.partition("=")
+        else:
+            key, value = part, ""
+        try:
+            out[_decode_component(key)] = _decode_component(value)
+        except ValueError:
+            continue
+    return out
+
+
+def _parse_port(raw: Any, *, missing_default: bool = True) -> int:
+    if raw is None:
+        if missing_default:
+            return DEFAULT_PORT
+        raise ValueError("端口无效")
+    if isinstance(raw, bool):
+        raise ValueError("端口无效")
+    if isinstance(raw, int):
+        port = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return DEFAULT_PORT
+        try:
+            port = int(text)
+        except ValueError as exc:
+            raise ValueError("端口无效") from exc
+    if port < 1 or port > 65535:
+        raise ValueError("端口无效")
+    return port
+
+
 def parse_pair_uri(raw: str) -> dict[str, Any]:
     """解析配对 URI 或兼容 JSON 文本，返回 host/port/invite。"""
     text = (raw or "").strip()
@@ -39,14 +95,9 @@ def parse_pair_uri(raw: str) -> dict[str, Any]:
             raise ValueError("配对 JSON 无效")
         host = str(data.get("host") or "").strip()
         invite = str(data.get("invite") or data.get("code") or "").strip().upper()
-        try:
-            port = int(data.get("port") or 17820)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("端口无效") from exc
+        port = _parse_port(data.get("port"))
         if not host or not invite:
             raise ValueError("缺少 host 或 invite")
-        if port < 1 or port > 65535:
-            raise ValueError("端口无效")
         return {"host": host, "port": port, "invite": invite}
 
     # 兼容 lingshu://pair?... 与 lingshu:pair?...
@@ -64,20 +115,14 @@ def parse_pair_uri(raw: str) -> dict[str, Any]:
         raise ValueError("不是灵枢配对二维码")
     # urlparse 已去掉 fragment；再保险去掉 query 内残留的 # 段
     query = parsed.query.split("#", 1)[0]
-    qs = parse_qs(query, keep_blank_values=True)
-    host = (qs.get("host") or [""])[0].strip()
-    invite = (qs.get("invite") or qs.get("code") or [""])[0].strip().upper()
+    qs = _parse_query(query)
+    host = (qs.get("host") or "").strip()
+    invite = (qs.get("invite") or qs.get("code") or "").strip().upper()
     # fragment 不应并入 invite（部分客户端会把 #frag 拼进末段）
     invite = invite.split("#", 1)[0].strip().upper()
-    raw_port = (qs.get("port") or ["17820"])[0]
-    try:
-        port = int(raw_port)
-    except ValueError as exc:
-        raise ValueError("端口无效") from exc
+    port = _parse_port(qs.get("port"))
     if not host or not invite:
         raise ValueError("缺少 host 或 invite")
-    if port < 1 or port > 65535:
-        raise ValueError("端口无效")
     return {"host": host, "port": port, "invite": invite}
 
 

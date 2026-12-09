@@ -132,12 +132,16 @@ class AccountStore:
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(_SCHEMA)
         self._db.commit()
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
         self._lock = threading.RLock()
         self._hasher = PasswordHasher()
         self._aes = AESGCM(hashlib.sha256(secret).digest())
         self._jwt_key = hashlib.sha256(b"jwt:" + secret).hexdigest()
-        # 登录锁定：主锁按「来源 + 邮箱」（避免单邮箱锁死正常用户）；
-        # 另加按邮箱的宽松上限，防止伪造/轮换来源绕过暴力破解限制。
+        # 登录锁定：主锁按「来源 + 邮箱」；另加按邮箱的宽松上限限制错密暴力破解。
+        # 正确密码始终放行（不因攻击者刷失败而锁死持有正确密码的用户）。
         self._failures: dict[str, int] = {}
         self._locked_until: dict[str, float] = {}
         self._email_failures: dict[str, int] = {}
@@ -170,13 +174,6 @@ class AccountStore:
         src = (source or "unknown").strip() or "unknown"
         lock_key = f"{src}|{email}"
         with self._lock:
-            now = time.time()
-            until = self._locked_until.get(lock_key, 0.0)
-            if now < until:
-                raise LoginLockedError(f"登录失败次数过多，请 {int(until - now) + 1} 秒后再试")
-            email_until = self._email_locked_until.get(email, 0.0)
-            if now < email_until:
-                raise LoginLockedError(f"登录失败次数过多，请 {int(email_until - now) + 1} 秒后再试")
             row = self._db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if row is not None:
             try:
@@ -190,7 +187,15 @@ class AccountStore:
                     self._email_failures.pop(email, None)
                     self._email_locked_until.pop(email, None)
                 return User(id=row["id"], email=row["email"])
+        # 仅错误密码受锁定；正确密码已在上方放行
         with self._lock:
+            now = time.time()
+            until = self._locked_until.get(lock_key, 0.0)
+            if now < until:
+                raise LoginLockedError(f"登录失败次数过多，请 {int(until - now) + 1} 秒后再试")
+            email_until = self._email_locked_until.get(email, 0.0)
+            if now < email_until:
+                raise LoginLockedError(f"登录失败次数过多，请 {int(email_until - now) + 1} 秒后再试")
             count = self._failures.get(lock_key, 0) + 1
             self._failures[lock_key] = count
             email_count = self._email_failures.get(email, 0) + 1

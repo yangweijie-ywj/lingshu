@@ -479,16 +479,13 @@ class LingshuHub:
         serializable = []
         for state in items:
             with state.lock:
-                # 运行中任务重启后标为 error（无法恢复进行中的 Agent 循环）
-                status = state.status
-                if status in {"running", "waiting_approval"}:
-                    status = "error"
+                # 文件保存真实状态；加载（重启）时再把未完成的 running/waiting_approval 转成 error
                 serializable.append(
                     {
                         "id": state.id,
                         "title": state.title,
                         "created_at": state.created_at,
-                        "status": status,
+                        "status": state.status,
                         "seq": state.seq,
                         "events_truncated": state.events_truncated,
                         "truncated_before_id": state.truncated_before_id,

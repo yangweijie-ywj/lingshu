@@ -369,7 +369,9 @@ def test_login_email_cap_across_sources(tmp_path: Path) -> None:
             accounts.login("v@example.com", "wrong", source=f"src-{i}")
     with pytest.raises(LoginLockedError):
         accounts.login("v@example.com", "wrong", source="src-new")
-    # 正确密码在锁定期仍失败；换来源也不能立刻暴力猜
+    # 错误密码仍被邮箱上限拦住；正确密码不受影响
+    user = accounts.login("v@example.com", "password123", source="src-legit")
+    assert user.email == "v@example.com"
     accounts.close()
 
 

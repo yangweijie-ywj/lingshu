@@ -61,4 +61,27 @@ class PairUriTest {
             PairUri.parse("lingshu://other?host=1.2.3.4&port=17820&invite=AB12CD")
         }
     }
+
+    @Test
+    fun emptyPortDefaults() {
+        val info = PairUri.parse("lingshu://pair?host=1.2.3.4&port=&invite=AB12CD")
+        assertEquals(17820, info.port)
+        assertEquals("1.2.3.4", info.host)
+    }
+
+    @Test
+    fun rejectJsonInvalidPortString() {
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("""{"host":"1.2.3.4","port":"abc","invite":"AB12CD"}""")
+        }
+        assertEquals("端口无效", ex.message)
+    }
+
+    @Test
+    fun rejectBadHostPercentEncoding() {
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            PairUri.parse("lingshu://pair?host=%zz&port=17820&invite=AB12CD")
+        }
+        assertEquals("缺少 host 或 invite", ex.message)
+    }
 }
