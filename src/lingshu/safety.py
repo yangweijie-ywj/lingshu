@@ -342,6 +342,88 @@ def _is_safe_awk(tokens: list[str]) -> bool:
     return True
 
 
+def _sed_script_has_exec(script: str) -> bool:
+    """GNU sed 脚本中的 e/E 可执行外部命令（含 s///e 标志）。"""
+    text = script or ""
+    if not text:
+        return False
+    # 独立 e/E 指令（可带地址：1e、/re/e、$e 等）
+    if re.search(
+        r"(^|[;\n{])\s*(?:\d+|\$|/(?:\\.|[^/])*/)?\s*[eE](?:\s|$)",
+        text,
+    ):
+        return True
+    # s///e：替换结果当作 shell 执行；分隔符可为非空白字符
+    if re.search(
+        r"(^|[;\n{])\s*(?:\d+|\$|/(?:\\.|[^/])*/)?\s*s(.)(?:\\.|(?!\2).)*\2(?:\\.|(?!\2).)*\2[0-9gIpMm]*[eE]",
+        text,
+    ):
+        return True
+    return False
+
+
+def _is_safe_sed(tokens: list[str]) -> bool:
+    """允许只读替换；原地编辑、-f 脚本文件、含 e/E 执行指令的需确认。"""
+    scripts: list[str] = []
+    has_expr = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "-i" or t.startswith("-i") or t in {"--in-place"} or t.startswith("--in-place="):
+            return False
+        if t in {"-f", "--file"}:
+            return False
+        if t.startswith("--file="):
+            return False
+        if t in {"-e", "--expression"}:
+            has_expr = True
+            if i + 1 >= len(tokens):
+                return False
+            scripts.append(tokens[i + 1])
+            i += 2
+            continue
+        if t.startswith("--expression="):
+            has_expr = True
+            scripts.append(t.split("=", 1)[1])
+            i += 1
+            continue
+        if t.startswith("-") and t != "-":
+            # -n/-r/-E 等选项（-E 是扩展正则，不是脚本里的 E 指令）
+            i += 1
+            continue
+        # 无 -e/-f 时，第一个非选项参数是脚本
+        if not has_expr and not scripts:
+            scripts.append(t)
+            i += 1
+            continue
+        i += 1
+    return not any(_sed_script_has_exec(s) for s in scripts)
+
+
+def _is_safe_curl_wget(tokens: list[str]) -> bool:
+    """允许只读拉取；写入本地文件的输出选项需确认。"""
+    for t in tokens[1:]:
+        if t in {
+            "-o",
+            "-O",
+            "--output",
+            "--remote-name",
+            "--remote-name-all",
+            "--output-document",
+            "--output-file",  # wget 日志文件也会写本地
+            "--output-dir",
+        }:
+            return False
+        if (
+            t.startswith("--output=")
+            or t.startswith("--output-document=")
+            or t.startswith("--output-file=")
+            or t.startswith("--output-dir=")
+        ):
+            return False
+    return True
+
+
 def _is_safe_git(tokens: list[str]) -> bool:
     if len(tokens) < 2:
         return False
@@ -485,10 +567,9 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
             "env",
             "help",
         }
-    if base in {"make", "gmake"}:
-        return True
-    if base in {"mvn", "gradle", "gradlew"}:
-        return True
+    # make/gmake/mvn/gradle/gradlew：构建文件/插件可删文件，默认需确认
+    if base in {"make", "gmake", "mvn", "gradle", "gradlew"}:
+        return False
     if base in {"ruff", "black", "isort", "mypy", "flake8", "pylint", "pytest"}:
         return True
     if base in {"docker"}:
@@ -506,8 +587,9 @@ def _is_safe_tokens(tokens: list[str]) -> bool:
             "help",
         }
     if base in {"sed"}:
-        # 原地编辑需确认
-        return not any(t == "-i" or t.startswith("-i") for t in tokens[1:])
+        return _is_safe_sed(tokens)
+    if base in {"curl", "wget"}:
+        return _is_safe_curl_wget(tokens)
     if base in {"find"}:
         joined = " ".join(tokens[1:]).lower()
         if re.search(r"(^|\s)-(delete|exec|execdir)(\s|$)", joined):
