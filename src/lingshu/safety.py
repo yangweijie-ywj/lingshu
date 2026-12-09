@@ -1608,8 +1608,102 @@ def _awk_has_print_redirect(text: str) -> bool:
     return False
 
 
+# mawk / gawk 的 -W 实现选项名（不含 =value）；用于缩写与未知项判定
+_AWK_W_OPTIONS = {
+    # mawk
+    "version",
+    "compat",
+    "dump",
+    "help",
+    "interactive",
+    "exec",
+    "posix",
+    "random",
+    "sprintf",
+    "usage",
+    # gawk（含历史别名）
+    "traditional",
+    "copyleft",
+    "copyright",
+    "dump-variables",
+    "gen-po",
+    "gen-pot",
+    "lint",
+    "lint-old",
+    "non-decimal-data",
+    "profile",
+    "re-interval",
+    "source",
+    "use-lc-numeric",
+}
+
+# gawk 长选项全集（唯一前缀 / 歧义含危险项时取更严）
+_AWK_LONG_OPTIONS = {
+    "--field-separator",
+    "--assign",
+    "--file",
+    "--characters-as-bytes",
+    "--traditional",
+    "--compat",
+    "--copyright",
+    "--copyleft",
+    "--dump-variables",
+    "--debug",
+    "--source",
+    "--exec",
+    "--gen-pot",
+    "--gen-po",
+    "--help",
+    "--include",
+    "--trace",
+    "--csv",
+    "--load",
+    "--lint",
+    "--lint-old",
+    "--bignum",
+    "--non-decimal-data",
+    "--use-lc-numeric",
+    "--pretty-print",
+    "--optimize",
+    "--no-optimize",
+    "--profile",
+    "--posix",
+    "--re-interval",
+    "--sandbox",
+    "--usage",
+    "--version",
+}
+
+# 外部程序 / 库 / 扩展来源（内容对策略不可见）
+_AWK_LONG_EXTERNAL_SOURCE = {"--exec", "--file", "--include", "--load"}
+
+
+def _awk_w_name_is_unsafe(name: str) -> bool:
+    """-W 选项名（可缩写）：exec 及其前缀需确认；未知实现选项也需确认。"""
+    key = (name or "").lower().split("=", 1)[0].strip()
+    if not key:
+        return True
+    matches = [opt for opt in _AWK_W_OPTIONS if opt.startswith(key)]
+    if not matches:
+        return True
+    # 歧义时若候选含 exec，取更严（需确认）
+    return "exec" in matches
+
+
+def _awk_long_is_external_source(name: str) -> bool:
+    """GNU 长选项：唯一前缀命中外部来源，或歧义候选含外部来源 → 需确认。"""
+    if not name.startswith("--") or name == "--":
+        return False
+    if name in _AWK_LONG_OPTIONS:
+        return name in _AWK_LONG_EXTERNAL_SOURCE
+    matches = [opt for opt in _AWK_LONG_OPTIONS if opt.startswith(name)]
+    if not matches:
+        return False
+    return any(m in _AWK_LONG_EXTERNAL_SOURCE for m in matches)
+
+
 def _is_safe_awk(tokens: list[str]) -> bool:
-    """简单文本处理可放行；含 system()/管道/getline/-i inplace/-l、print 重定向、-f 的需确认。"""
+    """简单文本处理可放行；含 system()/管道/getline、外部程序/库/扩展、print 重定向的需确认。"""
     joined = " ".join(tokens[1:])
     if re.search(r"\bsystem\s*\(", joined, re.I):
         return False
@@ -1617,30 +1711,51 @@ def _is_safe_awk(tokens: list[str]) -> bool:
         return False
     if "|" in joined:
         return False
+    # gawk @include / @load：引入外部源文件或扩展，内容不可见
+    if re.search(r"@\s*(include|load)\b", joined, re.I):
+        return False
     # 仅拦 print/printf 的 > / >> 输出重定向，不误伤比较运算符
     if _awk_has_print_redirect(joined):
         return False
     i = 1
     while i < len(tokens):
         t = tokens[i]
+        # 扩展库 -l / --load
         if t in {"-l", "--load"} or t.startswith("--load="):
             return False
         if t.startswith("-l") and not t.startswith("--") and len(t) > 2:
             return False
-        # 外部程序文件内容不可见
+        # 外部程序文件 -f / --file
         if t in {"-f", "--file"} or t.startswith("--file="):
             return False
         if t.startswith("-f") and not t.startswith("--") and len(t) > 2:
             return False
-        if t in {"-i", "--include"}:
-            if i + 1 < len(tokens) and tokens[i + 1].lower() == "inplace":
+        # gawk -E / -Efile：与 -f 类似，程序来自外部文件
+        if t == "-E" or (t.startswith("-E") and not t.startswith("--") and len(t) > 2):
+            return False
+        # gawk -i / --include：加载库文件（含历史的 -i inplace）
+        if t in {"-i", "--include"} or t.startswith("--include="):
+            return False
+        if t.startswith("-i") and not t.startswith("--") and len(t) > 2:
+            return False
+        # mawk/gawk -W …：exec 及其缩写从外部文件读程序
+        if t == "-W":
+            if i + 1 >= len(tokens) or _awk_w_name_is_unsafe(tokens[i + 1]):
                 return False
             i += 2
             continue
-        if t.startswith("-i") and len(t) > 2 and t[2:].lower() == "inplace":
-            return False
-        if t.lower() in {"-iinplace", "--include=inplace"}:
-            return False
+        if t.startswith("-W") and len(t) > 2:
+            if _awk_w_name_is_unsafe(t[2:]):
+                return False
+            i += 1
+            continue
+        # GNU 长选项唯一前缀：--exec / --include / --load / --file
+        if t.startswith("--"):
+            name = t.split("=", 1)[0]
+            if _awk_long_is_external_source(name):
+                return False
+            i += 1
+            continue
         i += 1
     return True
 
