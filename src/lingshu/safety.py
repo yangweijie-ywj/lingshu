@@ -948,15 +948,150 @@ def _is_safe_httpx_cli(tokens: list[str]) -> bool:
     return True
 
 
+def _gnu_long_uniquely_matches(name: str, targets: set[str], all_options: set[str]) -> bool:
+    """GNU 长选项唯一前缀：name 在 all_options 中是否唯一对应 targets 之一。
+
+    例如 sort 的 ``--o`` / ``--ou`` 唯一对应 ``--output``；``--c`` 同时前缀
+    ``--check`` 与 ``--compress-program`` 时不算唯一（GNU 会报 ambiguous）。
+    """
+    if not name.startswith("--") or name == "--":
+        return False
+    matches = [opt for opt in all_options if opt.startswith(name)]
+    return len(matches) == 1 and matches[0] in targets
+
+
+# sort(1) 长选项全集（用于唯一前缀判定；危险项：写文件 / 外部压缩程序）
+_SORT_LONG_OPTIONS = {
+    "--ignore-leading-blanks",
+    "--dictionary-order",
+    "--ignore-case",
+    "--general-numeric-sort",
+    "--human-numeric-sort",
+    "--ignore-nonprinting",
+    "--month-sort",
+    "--numeric-sort",
+    "--random-sort",
+    "--random-source",
+    "--reverse",
+    "--sort",
+    "--version-sort",
+    "--batch-size",
+    "--check",
+    "--compress-program",
+    "--debug",
+    "--files0-from",
+    "--key",
+    "--merge",
+    "--output",
+    "--stable",
+    "--buffer-size",
+    "--field-separator",
+    "--temporary-directory",
+    "--parallel",
+    "--unique",
+    "--zero-terminated",
+    "--help",
+    "--version",
+}
+_SORT_DANGEROUS_LONG = {"--output", "--compress-program"}
+
+# git grep 长选项（含常见 --no- 形态），用于 --open-files-in-pager 唯一前缀
+_GIT_GREP_LONG_OPTIONS = {
+    "--cached",
+    "--no-cached",
+    "--no-index",
+    "--index",
+    "--untracked",
+    "--no-untracked",
+    "--exclude-standard",
+    "--no-exclude-standard",
+    "--recurse-submodules",
+    "--no-recurse-submodules",
+    "--invert-match",
+    "--no-invert-match",
+    "--ignore-case",
+    "--no-ignore-case",
+    "--word-regexp",
+    "--no-word-regexp",
+    "--text",
+    "--no-text",
+    "--textconv",
+    "--no-textconv",
+    "--recursive",
+    "--no-recursive",
+    "--max-depth",
+    "--extended-regexp",
+    "--no-extended-regexp",
+    "--basic-regexp",
+    "--no-basic-regexp",
+    "--fixed-strings",
+    "--no-fixed-strings",
+    "--perl-regexp",
+    "--no-perl-regexp",
+    "--line-number",
+    "--no-line-number",
+    "--column",
+    "--no-column",
+    "--full-name",
+    "--no-full-name",
+    "--files-with-matches",
+    "--no-files-with-matches",
+    "--name-only",
+    "--no-name-only",
+    "--files-without-match",
+    "--no-files-without-match",
+    "--null",
+    "--no-null",
+    "--only-matching",
+    "--no-only-matching",
+    "--count",
+    "--no-count",
+    "--color",
+    "--no-color",
+    "--break",
+    "--no-break",
+    "--heading",
+    "--no-heading",
+    "--context",
+    "--no-context",
+    "--before-context",
+    "--no-before-context",
+    "--after-context",
+    "--no-after-context",
+    "--threads",
+    "--no-threads",
+    "--show-function",
+    "--no-show-function",
+    "--function-context",
+    "--no-function-context",
+    "--and",
+    "--or",
+    "--not",
+    "--quiet",
+    "--no-quiet",
+    "--all-match",
+    "--no-all-match",
+    "--open-files-in-pager",
+    "--no-open-files-in-pager",
+    "--ext-grep",
+    "--no-ext-grep",
+    "--max-count",
+    "--no-max-count",
+}
+_GIT_GREP_DANGEROUS_LONG = {"--open-files-in-pager"}
+
+
 def _is_safe_sort(tokens: list[str]) -> bool:
     i = 1
     while i < len(tokens):
         t = tokens[i]
         if t == "-o":
             return False
-        # GNU 长选项唯一前缀缩写：--out / --outp / --compress-prog 等
-        if t.startswith("--out") or t.startswith("--compress"):
-            return False
+        if t.startswith("--"):
+            name = t.partition("=")[0]
+            # 写文件 / 调用外部压缩程序：按 GNU 唯一前缀匹配（含 --o / --ou / --co）
+            if _gnu_long_uniquely_matches(name, _SORT_DANGEROUS_LONG, _SORT_LONG_OPTIONS):
+                return False
         if t.startswith("-") and not t.startswith("--"):
             # 短选项中的 -o（可粘连 -oFILE）
             opts = t[1:]
@@ -1104,10 +1239,14 @@ def _is_safe_git(tokens: list[str]) -> bool:
                 return False
     if sub == "grep":
         for t in tokens[2:]:
-            if t in {"-O", "--open-files-in-pager"} or t.startswith("--open-files-in-pager="):
-                return False
-            # -O<pager> 粘连，或短选项簇中的 O（如 -nO / -nOsh / -inO）
-            if t.startswith("-") and not t.startswith("--") and "O" in t[1:]:
+            if t.startswith("--"):
+                name = t.partition("=")[0]
+                # --open / --op 等唯一前缀 → --open-files-in-pager
+                if _gnu_long_uniquely_matches(name, _GIT_GREP_DANGEROUS_LONG, _GIT_GREP_LONG_OPTIONS):
+                    return False
+                continue
+            # -O / -O<pager> 粘连，或短选项簇中的 O（如 -nO / -nOsh / -inO）
+            if t.startswith("-") and "O" in t[1:]:
                 return False
     return True
 
