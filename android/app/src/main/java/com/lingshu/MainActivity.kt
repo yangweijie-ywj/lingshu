@@ -230,14 +230,24 @@ fun SessionsScreen(
     onLogout: () -> Unit
 ) {
     val repository = remember { LingshuRepository() }
-    val viewModel = remember { SessionsViewModel(repository) }
+    val viewModel = remember { SessionsViewModel(repository, prefsManager) }
     val uiState by viewModel.uiState.collectAsState()
     val status by viewModel.status.collectAsState()
+    val modelSwitchState by viewModel.modelSwitchState.collectAsState()
     
     var showLogoutDialog by remember { mutableStateOf(false) }
+    var showModelDialog by remember { mutableStateOf(false) }
+    var modelInput by remember { mutableStateOf("") }
     
     LaunchedEffect(Unit) {
         viewModel.loadSessions()
+    }
+
+    LaunchedEffect(modelSwitchState) {
+        if (modelSwitchState is ModelSwitchState.Success) {
+            showModelDialog = false
+            viewModel.clearModelSwitchState()
+        }
     }
     
     Scaffold(
@@ -274,7 +284,26 @@ fun SessionsScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text("电脑: ${st.host}", style = MaterialTheme.typography.bodyMedium)
-                        Text("模型: ${st.model}", style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "模型: ${st.model}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    modelInput = st.model
+                                    viewModel.clearModelSwitchState()
+                                    showModelDialog = true
+                                }
+                            ) {
+                                Text("切换模型")
+                            }
+                        }
                         Text("工作目录: ${st.workdir}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -296,7 +325,7 @@ fun SessionsScreen(
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(
-                                Icons.Default.Forum,
+                                Icons.Default.List,
                                 contentDescription = null,
                                 modifier = Modifier.size(64.dp),
                                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
@@ -360,6 +389,73 @@ fun SessionsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showLogoutDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showModelDialog) {
+        val switching = modelSwitchState is ModelSwitchState.Loading
+        val switchError = (modelSwitchState as? ModelSwitchState.Error)?.message
+        AlertDialog(
+            onDismissRequest = {
+                if (!switching) {
+                    showModelDialog = false
+                    viewModel.clearModelSwitchState()
+                }
+            },
+            title = { Text("切换模型") },
+            text = {
+                Column {
+                    Text(
+                        "将修改电脑端灵枢当前使用的模型。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = modelInput,
+                        onValueChange = { modelInput = it },
+                        label = { Text("模型名") },
+                        placeholder = { Text("例如 gpt-4o") },
+                        singleLine = true,
+                        enabled = !switching,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (switchError != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            switchError,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { viewModel.setModel(modelInput) },
+                    enabled = !switching && modelInput.isNotBlank()
+                ) {
+                    if (switching) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text("确认")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showModelDialog = false
+                        viewModel.clearModelSwitchState()
+                    },
+                    enabled = !switching
+                ) {
                     Text("取消")
                 }
             }
