@@ -35,6 +35,10 @@ interface LingshuApi {
         @Path("id") threadId: String,
         @Body request: PostMessageRequest
     ): Response<ThreadSummary>
+
+    // 中断正在运行的任务
+    @POST("/v1/threads/{id}/interrupt")
+    suspend fun interruptThread(@Path("id") threadId: String): Response<ThreadSummary>
     
     // 获取事件（长轮询）
     @GET("/v1/threads/{id}/events")
@@ -42,6 +46,10 @@ interface LingshuApi {
         @Path("id") threadId: String,
         @Query("after") after: Int
     ): Response<EventsResponse>
+
+    // 工作区按文件 diff（与电脑端审阅同一接口）
+    @GET("/v1/workspace/diff")
+    suspend fun getWorkspaceDiff(): Response<WorkspaceDiffResponse>
     
     // 响应审批
     @POST("/v1/approvals/{id}")

@@ -119,7 +119,7 @@ lingshu desktop -w .
 # 无密钥联调：lingshu desktop --mock
 ```
 
-界面打开 `http://127.0.0.1:17820/app/`：左侧项目与会话、中间对话、右侧审阅；点「手机遥控」显示二维码与 6 位邀请码。
+界面打开 `http://127.0.0.1:17820/app/`：左侧项目与会话、中间对话、右侧按文件审阅改动（含未跟踪）；运行中可中断任务。点「手机遥控」显示二维码与 6 位邀请码；安卓会话详情有「改动」页与中断按钮，共用 `/v1/workspace/diff`。
 
 完整说明见 [`docs/windows-desktop.md`](docs/windows-desktop.md)。
 

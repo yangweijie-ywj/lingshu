@@ -9,6 +9,9 @@
     pendingApprovalId: null,
     pendingApprovalReason: "",
     listTimer: null,
+    threadStatus: "",
+    diffFiles: [],
+    selectedDiffPath: null,
   };
 
   const el = {
@@ -26,6 +29,15 @@
     btnNew: document.getElementById("btn-new-thread"),
     btnWorkdir: document.getElementById("btn-workdir"),
     btnConnection: document.getElementById("btn-connection"),
+    btnInterrupt: document.getElementById("btn-interrupt"),
+    btnRefreshDiff: document.getElementById("btn-refresh-diff"),
+    diffFileList: document.getElementById("diff-file-list"),
+    diffEmpty: document.getElementById("diff-empty"),
+    diffError: document.getElementById("diff-error"),
+    diffView: document.getElementById("diff-view"),
+    diffViewPath: document.getElementById("diff-view-path"),
+    diffViewBody: document.getElementById("diff-view-body"),
+    btnDiffClose: document.getElementById("btn-diff-close"),
     connectionDialog: document.getElementById("connection-dialog"),
     approvalDialog: document.getElementById("approval-dialog"),
     approvalReason: document.getElementById("approval-reason"),
@@ -52,7 +64,16 @@
     approval_resolved: "审批结果",
     done: "完成",
     error: "错误",
+    interrupted: "已中断",
     notice: "提示",
+  };
+
+  const STATUS_LABEL = {
+    untracked: "新文件",
+    added: "新增",
+    modified: "修改",
+    deleted: "删除",
+    renamed: "重命名",
   };
 
   async function api(path, options = {}) {
@@ -93,7 +114,7 @@
     return JSON.stringify(payload, null, 2);
   }
 
-  function appendEvent(target, event, { review = false } = {}) {
+  function appendEvent(target, event) {
     const node = document.createElement("div");
     node.className = `event ${event.kind || ""}`;
     const kind = document.createElement("div");
@@ -105,10 +126,6 @@
     node.appendChild(body);
     target.appendChild(node);
     target.scrollTop = target.scrollHeight;
-
-    if (review && (event.kind === "tool" || event.kind === "tool_result" || event.kind === "approval")) {
-      // already rendering into review
-    }
   }
 
   function renderThreads(threads) {
@@ -135,6 +152,18 @@
     el.btnSend.disabled = !on;
   }
 
+  function setThreadStatus(status) {
+    state.threadStatus = status || "";
+    el.threadStatus.textContent = statusLabel(status);
+    el.threadStatus.className = `badge ${status || ""}`;
+    const busy = status === "running" || status === "waiting_approval";
+    if (el.btnInterrupt) {
+      el.btnInterrupt.hidden = !(state.threadId && busy);
+    }
+    // 运行中仍可输入草稿，但发送会由服务端拒绝；中断后立即可发
+    setComposerEnabled(Boolean(state.threadId));
+  }
+
   function updateApprovalBanner() {
     if (!el.approvalBanner) return;
     if (state.pendingApprovalId) {
@@ -156,12 +185,91 @@
     });
   }
 
+  function renderDiffLines(text) {
+    el.diffViewBody.innerHTML = "";
+    const lines = String(text || "").split("\n");
+    for (const line of lines) {
+      const span = document.createElement("div");
+      if (line.startsWith("+") && !line.startsWith("+++")) span.className = "diff-line-add";
+      else if (line.startsWith("-") && !line.startsWith("---")) span.className = "diff-line-del";
+      else if (line.startsWith("@@")) span.className = "diff-line-hunk";
+      span.textContent = line || " ";
+      el.diffViewBody.appendChild(span);
+    }
+  }
+
+  function showDiffFile(path) {
+    const file = state.diffFiles.find((f) => f.path === path);
+    state.selectedDiffPath = path;
+    for (const li of el.diffFileList.querySelectorAll("li")) {
+      li.classList.toggle("active", li.dataset.path === path);
+    }
+    if (!file) {
+      el.diffView.hidden = true;
+      return;
+    }
+    el.diffView.hidden = false;
+    el.diffViewPath.textContent = file.path;
+    renderDiffLines(file.diff || "（无 diff 内容）");
+  }
+
+  function renderDiffList(payload) {
+    const files = payload.files || [];
+    state.diffFiles = files;
+    el.diffFileList.innerHTML = "";
+    if (payload.error) {
+      el.diffError.hidden = false;
+      el.diffError.textContent = payload.error;
+    } else {
+      el.diffError.hidden = true;
+      el.diffError.textContent = "";
+    }
+    el.diffEmpty.hidden = files.length > 0;
+    if (!files.length) {
+      el.diffView.hidden = true;
+      state.selectedDiffPath = null;
+      return;
+    }
+    for (const file of files) {
+      const li = document.createElement("li");
+      li.dataset.path = file.path;
+      if (file.path === state.selectedDiffPath) li.classList.add("active");
+      const path = document.createElement("span");
+      path.className = "path";
+      path.textContent = file.path;
+      const tag = document.createElement("span");
+      tag.className = `tag ${file.status || ""}`;
+      tag.textContent = STATUS_LABEL[file.status] || file.status || "改动";
+      li.appendChild(path);
+      li.appendChild(tag);
+      li.addEventListener("click", () => showDiffFile(file.path));
+      el.diffFileList.appendChild(li);
+    }
+    if (state.selectedDiffPath && files.some((f) => f.path === state.selectedDiffPath)) {
+      showDiffFile(state.selectedDiffPath);
+    } else {
+      el.diffView.hidden = true;
+      state.selectedDiffPath = null;
+    }
+  }
+
+  async function refreshDiff() {
+    try {
+      const data = await api("/v1/workspace/diff");
+      renderDiffList(data);
+    } catch (err) {
+      el.diffError.hidden = false;
+      el.diffError.textContent = err.message || "加载改动失败";
+    }
+  }
+
   async function bootstrap() {
     const boot = await api("/v1/desktop/bootstrap");
     state.token = boot.token;
     await refreshStatus();
     await refreshThreads();
     await refreshConnection();
+    await refreshDiff();
     if (!state.listTimer) {
       state.listTimer = setInterval(() => {
         refreshThreads().catch(() => {});
@@ -181,6 +289,10 @@
   async function refreshThreads() {
     const data = await api("/v1/threads");
     renderThreads(data.threads || []);
+    if (state.threadId) {
+      const current = (data.threads || []).find((t) => t.id === state.threadId);
+      if (current) setThreadStatus(current.status);
+    }
   }
 
   async function refreshConnection() {
@@ -215,12 +327,10 @@
     el.chatLog.innerHTML = "";
     el.reviewLog.innerHTML = "";
     if (el.truncateBanner) el.truncateBanner.hidden = true;
-    setComposerEnabled(true);
     await refreshThreads();
     const detail = await api(`/v1/threads/${id}`);
     el.threadTitle.textContent = detail.title || "会话";
-    el.threadStatus.textContent = statusLabel(detail.status);
-    el.threadStatus.className = `badge ${detail.status || ""}`;
+    setThreadStatus(detail.status);
     if (detail.truncated) {
       showTruncationNotice(detail.truncated_before_id || 0);
     }
@@ -231,13 +341,14 @@
     for (const approval of detail.approvals || []) {
       showApproval(approval.id, approval.reason);
     }
+    await refreshDiff();
     startPolling();
   }
 
   function handleEvent(event, { initial = false } = {}) {
     const kind = event.kind;
     if (kind === "tool" || kind === "tool_result" || kind === "approval" || kind === "approval_resolved") {
-      appendEvent(el.reviewLog, event, { review: true });
+      appendEvent(el.reviewLog, event);
     }
     if (kind !== "delta") {
       appendEvent(el.chatLog, event);
@@ -253,13 +364,15 @@
       updateApprovalBanner();
       if (el.approvalDialog.open) el.approvalDialog.close();
     }
-    if (kind === "done" || kind === "error" || kind === "approval_resolved") {
+    if (kind === "tool_result" || kind === "done" || kind === "interrupted") {
+      refreshDiff().catch(() => {});
+    }
+    if (kind === "done" || kind === "error" || kind === "interrupted" || kind === "approval_resolved") {
       refreshThreads().catch(() => {});
       if (state.threadId) {
         api(`/v1/threads/${state.threadId}`)
           .then((detail) => {
-            el.threadStatus.textContent = statusLabel(detail.status);
-            el.threadStatus.className = `badge ${detail.status || ""}`;
+            setThreadStatus(detail.status);
           })
           .catch(() => {});
       }
@@ -321,11 +434,36 @@
         method: "POST",
         body: JSON.stringify({ text }),
       });
-      el.threadStatus.textContent = statusLabel("running");
-      el.threadStatus.className = "badge running";
+      setThreadStatus("running");
       startPolling();
     } catch (err) {
       alert(err.message);
+    }
+  });
+
+  el.btnInterrupt.addEventListener("click", async () => {
+    if (!state.threadId) return;
+    try {
+      await api(`/v1/threads/${state.threadId}/interrupt`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setThreadStatus("running"); // 等待 interrupted 事件后刷新为空闲
+      startPolling();
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  el.btnRefreshDiff.addEventListener("click", () => {
+    refreshDiff().catch((err) => alert(err.message));
+  });
+
+  el.btnDiffClose.addEventListener("click", () => {
+    el.diffView.hidden = true;
+    state.selectedDiffPath = null;
+    for (const li of el.diffFileList.querySelectorAll("li")) {
+      li.classList.remove("active");
     }
   });
 
@@ -338,6 +476,7 @@
         body: JSON.stringify({ workdir }),
       });
       await refreshStatus();
+      await refreshDiff();
       alert("已切换工作目录。已有会话会保留上下文，新任务使用该目录。");
     } catch (err) {
       alert(err.message);
@@ -373,7 +512,6 @@
   el.btnApprove.addEventListener("click", () => resolveApproval(true));
   el.btnReject.addEventListener("click", () => resolveApproval(false));
 
-  // Esc 关闭后仍保留待审批提示，并可重新打开
   el.approvalDialog.addEventListener("cancel", (ev) => {
     ev.preventDefault();
     el.approvalDialog.close();

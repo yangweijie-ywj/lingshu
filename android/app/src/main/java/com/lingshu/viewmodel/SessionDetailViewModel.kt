@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lingshu.api.ApprovalInfo
+import com.lingshu.api.DiffFile
 import com.lingshu.api.ThreadDetail
 import com.lingshu.api.ThreadEvent
 import com.lingshu.repository.LingshuRepository
@@ -33,6 +34,15 @@ class SessionDetailViewModel(
 
     private val _truncatedNotice = MutableStateFlow<String?>(null)
     val truncatedNotice: StateFlow<String?> = _truncatedNotice
+
+    private val _diffFiles = MutableStateFlow<List<DiffFile>>(emptyList())
+    val diffFiles: StateFlow<List<DiffFile>> = _diffFiles
+
+    private val _diffError = MutableStateFlow<String?>(null)
+    val diffError: StateFlow<String?> = _diffError
+
+    private val _threadStatus = MutableStateFlow("idle")
+    val threadStatus: StateFlow<String> = _threadStatus
     
     private var isObservingEvents = false
     
@@ -47,6 +57,7 @@ class SessionDetailViewModel(
             result.onSuccess { detail ->
                 _events.value = detail.events
                 _pendingApprovals.value = detail.approvals
+                _threadStatus.value = detail.status
                 _uiState.value = DetailUiState.Success(detail)
                 _sessionGone.value = false
                 if (detail.truncated) {
@@ -57,6 +68,7 @@ class SessionDetailViewModel(
                 if (!isObservingEvents) {
                     startObservingEvents()
                 }
+                refreshDiff()
             }.onFailure { error ->
                 val message = error.message ?: "加载失败"
                 if (message.contains("不存在") || message.contains("HTTP 404")) {
@@ -70,16 +82,42 @@ class SessionDetailViewModel(
             }
         }
     }
+
+    fun refreshDiff() {
+        viewModelScope.launch {
+            val result = repository.getWorkspaceDiff()
+            result.onSuccess { payload ->
+                _diffFiles.value = payload.files
+                _diffError.value = payload.error
+            }.onFailure { error ->
+                _diffError.value = error.message ?: "加载改动失败"
+            }
+        }
+    }
     
     fun sendMessage(text: String) {
         viewModelScope.launch {
             _sendError.value = null
             val result = repository.postMessage(threadId, text)
             result.onSuccess {
+                _threadStatus.value = it.status
                 loadDetail()
             }.onFailure { error ->
                 // 保留页面与输入，只显示错误
                 _sendError.value = error.message ?: "发送失败"
+            }
+        }
+    }
+
+    fun interrupt() {
+        viewModelScope.launch {
+            _sendError.value = null
+            val result = repository.interruptThread(threadId)
+            result.onSuccess {
+                _threadStatus.value = it.status
+                loadDetail()
+            }.onFailure { error ->
+                _sendError.value = error.message ?: "中断失败"
             }
         }
     }
@@ -131,6 +169,24 @@ class SessionDetailViewModel(
                             } else if (event.kind == "approval_resolved") {
                                 val approvalId = (event.payload["id"] as? String) ?: return@forEach
                                 _pendingApprovals.value = _pendingApprovals.value.filter { it.id != approvalId }
+                            } else if (event.kind == "done" || event.kind == "error" || event.kind == "interrupted") {
+                                refreshDiff()
+                                // 拉取最新状态（空闲 / 错误）
+                                repository.getThread(threadId).onSuccess { detail ->
+                                    _threadStatus.value = detail.status
+                                    val current = (_uiState.value as? DetailUiState.Success)?.detail
+                                    if (current != null) {
+                                        _uiState.value = DetailUiState.Success(
+                                            current.copy(
+                                                status = detail.status,
+                                                events = allEvents,
+                                                approvals = _pendingApprovals.value
+                                            )
+                                        )
+                                    }
+                                }
+                            } else if (event.kind == "tool_result") {
+                                refreshDiff()
                             }
                         }
                         
@@ -138,7 +194,8 @@ class SessionDetailViewModel(
                         if (current != null) {
                             val updated = current.copy(
                                 events = allEvents,
-                                approvals = _pendingApprovals.value
+                                approvals = _pendingApprovals.value,
+                                status = _threadStatus.value
                             )
                             _uiState.value = DetailUiState.Success(updated)
                         }

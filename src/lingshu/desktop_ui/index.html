@@ -45,8 +45,11 @@
       <section class="col center">
         <div class="panel grow chat-panel">
           <div class="row between chat-head">
-            <h2 id="thread-title">选择或新建会话</h2>
-            <span class="badge" id="thread-status"></span>
+            <div class="row chat-title-row">
+              <h2 id="thread-title">选择或新建会话</h2>
+              <span class="badge" id="thread-status"></span>
+            </div>
+            <button type="button" class="btn danger" id="btn-interrupt" hidden>中断</button>
           </div>
           <div id="truncate-banner" class="truncate-banner" hidden></div>
           <div id="chat-log" class="chat-log"></div>
@@ -58,10 +61,26 @@
       </section>
 
       <aside class="col right">
-        <section class="panel grow">
-          <h2>审阅</h2>
-          <p class="muted">工具输出、改动预览与危险命令审批</p>
-          <div id="review-log" class="review-log"></div>
+        <section class="panel grow review-panel">
+          <div class="row between">
+            <h2>审阅</h2>
+            <button type="button" class="btn ghost" id="btn-refresh-diff" title="刷新改动">刷新</button>
+          </div>
+          <p class="muted">本工作区改动（含未跟踪新文件）</p>
+          <div id="diff-empty" class="muted diff-empty">暂无改动</div>
+          <div id="diff-error" class="diff-error" hidden></div>
+          <ul id="diff-file-list" class="diff-file-list"></ul>
+          <div id="diff-view" class="diff-view" hidden>
+            <div class="row between diff-view-head">
+              <strong id="diff-view-path"></strong>
+              <button type="button" class="btn ghost" id="btn-diff-close">关闭</button>
+            </div>
+            <pre id="diff-view-body" class="diff-view-body"></pre>
+          </div>
+          <details class="activity-fold">
+            <summary>工具与审批记录</summary>
+            <div id="review-log" class="review-log"></div>
+          </details>
         </section>
       </aside>
     </main>

@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lingshu.agent import Agent
+from lingshu.agent import Agent, AgentInterrupted
 from lingshu.config import Settings
 from lingshu.llm import LLMClient, LLMError, OpenAICompatClient, scripted_write_hello
 from lingshu.pairing import PairingStore
 from lingshu.prompts import SYSTEM_PROMPT
 from lingshu.redact import redact_text
+from lingshu.workspace_diff import collect_workspace_diff
 
 
 PAIR_FREE_ATTEMPTS = 5
@@ -91,6 +92,7 @@ class ThreadState:
     saved_messages: list[dict[str, Any]] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     waiters: list[threading.Event] = field(default_factory=list)
+    cancel: threading.Event = field(default_factory=threading.Event)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -336,6 +338,10 @@ class LingshuHub:
             "mock": self.mock,
         }
 
+    def workspace_diff(self) -> dict[str, Any]:
+        """电脑端/手机端共用：工作区按文件的改动 diff（含未跟踪）。"""
+        return collect_workspace_diff(self.settings.workdir)
+
     def post_message(self, tid: str, text: str) -> dict[str, Any]:
         text = (text or "").strip()
         if not text:
@@ -348,12 +354,32 @@ class LingshuHub:
         with state.lock:
             if state.status in {"running", "waiting_approval"}:
                 raise RuntimeError("该会话正在执行任务，请稍候")
+            state.cancel.clear()
             state.status = "running"
             if state.title in {"新会话", ""}:
                 state.title = text[:40]
         self._persist_threads()
         worker = threading.Thread(target=self._run_ask, args=(state, text), daemon=True)
         worker.start()
+        return self._thread_summary(state)
+
+    def interrupt_thread(self, tid: str) -> dict[str, Any]:
+        """中断正在运行（或等待审批）的任务；会话回到空闲，可继续发指令。"""
+        state = self._get(tid)
+        if state is None:
+            raise KeyError(tid)
+        with state.lock:
+            if state.status not in {"running", "waiting_approval"}:
+                raise RuntimeError("当前没有正在运行的任务")
+            state.cancel.set()
+        # 若卡在审批上：按拒绝处理，让 confirm 返回，随后 Agent 检查 cancel
+        with self._lock:
+            pending = [
+                a for a in self.approvals.values() if a.thread_id == tid and not a.event.is_set()
+            ]
+        for approval in pending:
+            approval.allowed = False
+            approval.event.set()
         return self._thread_summary(state)
 
     def resolve_approval(self, approval_id: str, allow: bool) -> dict[str, Any]:
@@ -371,16 +397,26 @@ class LingshuHub:
             agent.ask(text)
             with state.lock:
                 state.status = "idle"
+                state.cancel.clear()
                 if state.agent is not None:
                     state.saved_messages = list(state.agent.messages)
             self._push(state, "done", {"ok": True})
+        except AgentInterrupted:
+            with state.lock:
+                state.status = "idle"
+                state.cancel.clear()
+                if state.agent is not None:
+                    state.saved_messages = list(state.agent.messages)
+            self._push(state, "interrupted", {"ok": True, "message": "任务已中断"})
         except LLMError as exc:
             with state.lock:
                 state.status = "error"
+                state.cancel.clear()
             self._push(state, "error", {"message": str(exc)})
         except Exception as exc:
             with state.lock:
                 state.status = "error"
+                state.cancel.clear()
             self._push(state, "error", {"message": redact_text(str(exc))})
 
     def _agent_for(self, state: ThreadState) -> Agent:
@@ -393,12 +429,16 @@ class LingshuHub:
             def on_event(kind: str, payload: dict[str, Any]) -> None:
                 self._push(state, kind, payload)
 
+            def should_cancel() -> bool:
+                return state.cancel.is_set()
+
             state.agent = Agent(
                 self.settings,
                 llm,
                 confirm=confirm,
                 auto_approve=False,
                 on_event=on_event,
+                should_cancel=should_cancel,
             )
             # 切换工作目录/模型或重启后：还原历史消息，并刷新 system 中的 workdir
             if state.saved_messages:
@@ -417,6 +457,9 @@ class LingshuHub:
                 rebuilt = self._messages_from_events(state)
                 if rebuilt:
                     state.agent.messages = rebuilt
+        else:
+            # 复用已有 Agent 时仍绑定当前会话的中断标志
+            state.agent.should_cancel = lambda: state.cancel.is_set()
         return state.agent
 
     def _messages_from_events(self, state: ThreadState) -> list[dict[str, Any]] | None:
@@ -440,6 +483,8 @@ class LingshuHub:
         return msgs if found else None
 
     def _confirm(self, state: ThreadState, reason: str) -> bool:
+        if state.cancel.is_set():
+            return False
         pending = PendingApproval(id=uuid.uuid4().hex[:10], thread_id=state.id, reason=reason)
         with self._lock:
             self.approvals[pending.id] = pending
@@ -447,12 +492,24 @@ class LingshuHub:
             state.status = "waiting_approval"
         self._persist_threads()
         self._push(state, "approval", {"id": pending.id, "reason": reason})
-        ok = pending.event.wait(timeout=300)
+        # 分段等待，便于中断时尽快返回
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            if state.cancel.is_set():
+                pending.allowed = False
+                pending.event.set()
+                break
+            if pending.event.wait(timeout=0.5):
+                break
         with self._lock:
             self.approvals.pop(pending.id, None)
         with state.lock:
-            state.status = "running"
-        allowed = bool(ok and pending.allowed)
+            if state.cancel.is_set():
+                # 中断路径由 _run_ask 置 idle；此处保持 running 直到 Agent 抛出
+                state.status = "running"
+            else:
+                state.status = "running"
+        allowed = bool(pending.event.is_set() and pending.allowed and not state.cancel.is_set())
         self._push(state, "approval_resolved", {"id": pending.id, "allowed": allowed})
         return allowed
 

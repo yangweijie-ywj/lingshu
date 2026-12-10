@@ -90,6 +90,32 @@ class LingshuRepository {
             Result.failure(e)
         }
     }
+
+    suspend fun interruptThread(threadId: String): Result<ThreadSummary> {
+        return try {
+            val response = api().interruptThread(threadId)
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                Result.failure(Exception(parseError(response)))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getWorkspaceDiff(): Result<WorkspaceDiffResponse> {
+        return try {
+            val response = api().getWorkspaceDiff()
+            if (response.isSuccessful && response.body() != null) {
+                Result.success(response.body()!!)
+            } else {
+                Result.failure(Exception(parseError(response)))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
     
     suspend fun resolveApproval(approvalId: String, allow: Boolean): Result<Unit> {
         return try {
