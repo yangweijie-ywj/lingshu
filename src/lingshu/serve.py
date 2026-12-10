@@ -110,6 +110,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/threads":
             self._json(200, {"threads": hub.list_threads()})
             return
+        if path == "/v1/workspace/diff":
+            self._json(200, hub.workspace_diff())
+            return
         if path.startswith("/v1/threads/") and path.endswith("/events"):
             tid = path.split("/")[3]
             raw_after = (qs.get("after") or ["0"])[0]
@@ -165,6 +168,10 @@ class Handler(BaseHTTPRequestHandler):
                 tid = path.split("/")[3]
                 text = str(body.get("text") or body.get("content") or "")
                 self._json(202, hub.post_message(tid, text))
+                return
+            if path.startswith("/v1/threads/") and path.endswith("/interrupt"):
+                tid = path.split("/")[3]
+                self._json(200, hub.interrupt_thread(tid))
                 return
             if path.startswith("/v1/approvals/"):
                 aid = path.split("/")[3]

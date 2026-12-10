@@ -17,6 +17,11 @@ from lingshu.tools.base import CommandRunner, ToolContext, ToolRegistry
 OnText = Callable[[str], None]
 OnTool = Callable[[str, str], None]
 OnEvent = Callable[[str, dict[str, Any]], None]
+ShouldCancel = Callable[[], bool]
+
+
+class AgentInterrupted(Exception):
+    """任务被用户中断。"""
 
 
 @dataclass
@@ -24,6 +29,7 @@ class AgentResult:
     text: str
     steps: int
     tool_trace: list[str] = field(default_factory=list)
+    interrupted: bool = False
 
 
 class Agent:
@@ -38,12 +44,14 @@ class Agent:
         session: SessionLog | None = None,
         on_event: OnEvent | None = None,
         runner: CommandRunner | None = None,
+        should_cancel: ShouldCancel | None = None,
     ) -> None:
         self.settings = settings
         self.llm = llm
         self.registry = registry or build_registry()
         self.session = session
         self.on_event = on_event
+        self.should_cancel = should_cancel
         self.ctx = ToolContext(
             workdir=settings.workdir,
             confirm_shell=settings.confirm_shell,
@@ -72,6 +80,7 @@ class Agent:
         final = ""
 
         for step in range(1, self.settings.max_iterations + 1):
+            self._raise_if_cancelled()
 
             def _stream(piece: str) -> None:
                 if on_text:
@@ -79,7 +88,9 @@ class Agent:
                 self._emit("delta", {"text": piece})
 
             result: ChatResult = self.llm.chat(self.messages, tools, on_text=_stream)
+            self._raise_if_cancelled()
             if result.tool_calls:
+                # 先跑完本轮全部 tool_result，再检查中断，避免留下半截 tool_calls
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
                     "content": result.content or None,
@@ -91,7 +102,10 @@ class Agent:
                     if on_tool:
                         on_tool(tc.name, preview)
                     self._emit("tool", {"name": tc.name, "preview": preview})
-                    output = self.registry.execute(self.ctx, tc.name, tc.arguments)
+                    if self.should_cancel and self.should_cancel():
+                        output = '{"ok": false, "error": "任务已中断"}'
+                    else:
+                        output = self.registry.execute(self.ctx, tc.name, tc.arguments)
                     self._emit("tool_result", {"name": tc.name, "output": output[:4000]})
                     trace.append(f"{tc.name}: {preview}")
                     if self.session:
@@ -104,6 +118,7 @@ class Agent:
                             "content": output,
                         }
                     )
+                self._raise_if_cancelled()
                 continue
 
             final = result.content or ""
@@ -116,6 +131,10 @@ class Agent:
         final = "已达到最大工具调用步数，请把任务拆小后再试，或提高 max_iterations。"
         self._emit("assistant", {"text": final, "steps": self.settings.max_iterations})
         return AgentResult(text=final, steps=self.settings.max_iterations, tool_trace=trace)
+
+    def _raise_if_cancelled(self) -> None:
+        if self.should_cancel and self.should_cancel():
+            raise AgentInterrupted("任务已中断")
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self.on_event:

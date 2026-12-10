@@ -696,9 +696,15 @@ fun SessionDetailScreen(
     val pendingApprovals by viewModel.pendingApprovals.collectAsState()
     val sendError by viewModel.sendError.collectAsState()
     val truncatedNotice by viewModel.truncatedNotice.collectAsState()
+    val diffFiles by viewModel.diffFiles.collectAsState()
+    val diffError by viewModel.diffError.collectAsState()
+    val threadStatus by viewModel.threadStatus.collectAsState()
     
     var messageText by remember { mutableStateOf("") }
     var pendingClear by remember { mutableStateOf<String?>(null) }
+    var selectedTab by remember { mutableStateOf(0) }
+    var expandedDiffPath by remember { mutableStateOf<String?>(null) }
+    val busy = threadStatus == "running" || threadStatus == "waiting_approval"
     
     LaunchedEffect(Unit) {
         viewModel.loadDetail()
@@ -727,17 +733,29 @@ fun SessionDetailScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        when (val s = uiState) {
-                            is DetailUiState.Success -> s.detail.title
-                            is DetailUiState.Gone -> "会话已失效"
-                            else -> "会话详情"
+                    Column {
+                        Text(
+                            when (val s = uiState) {
+                                is DetailUiState.Success -> s.detail.title
+                                is DetailUiState.Gone -> "会话已失效"
+                                else -> "会话详情"
+                            }
+                        )
+                        if (uiState is DetailUiState.Success) {
+                            StatusBadge(threadStatus)
                         }
-                    )
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = { navController.navigateUp() }) {
                         Icon(Icons.Default.ArrowBack, "返回")
+                    }
+                },
+                actions = {
+                    if (busy && uiState !is DetailUiState.Gone) {
+                        TextButton(onClick = { viewModel.interrupt() }) {
+                            Text("中断")
+                        }
                     }
                 }
             )
@@ -799,24 +817,82 @@ fun SessionDetailScreen(
                 }
             }
             is DetailUiState.Success -> {
-                LazyColumn(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding)
-                        .padding(horizontal = 16.dp)
                 ) {
-                    if (!truncatedNotice.isNullOrBlank()) {
-                        item {
-                            Text(
-                                text = truncatedNotice ?: "",
-                                color = MaterialTheme.colorScheme.tertiary,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        }
+                    TabRow(selectedTabIndex = selectedTab) {
+                        Tab(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            text = { Text("输出") }
+                        )
+                        Tab(
+                            selected = selectedTab == 1,
+                            onClick = {
+                                selectedTab = 1
+                                viewModel.refreshDiff()
+                            },
+                            text = { Text("改动") }
+                        )
                     }
-                    items(events) { event ->
-                        EventItem(event)
+                    if (selectedTab == 0) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp)
+                        ) {
+                            if (!truncatedNotice.isNullOrBlank()) {
+                                item {
+                                    Text(
+                                        text = truncatedNotice ?: "",
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                }
+                            }
+                            items(events) { event ->
+                                EventItem(event)
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp)
+                        ) {
+                            if (!diffError.isNullOrBlank()) {
+                                item {
+                                    Text(
+                                        text = diffError ?: "",
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                }
+                            }
+                            if (diffFiles.isEmpty() && diffError.isNullOrBlank()) {
+                                item {
+                                    Text(
+                                        text = "暂无改动",
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                        modifier = Modifier.padding(vertical = 16.dp)
+                                    )
+                                }
+                            }
+                            items(diffFiles, key = { it.path }) { file ->
+                                DiffFileItem(
+                                    file = file,
+                                    expanded = expandedDiffPath == file.path,
+                                    onToggle = {
+                                        expandedDiffPath =
+                                            if (expandedDiffPath == file.path) null else file.path
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -859,6 +935,55 @@ fun SessionDetailScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun DiffFileItem(
+    file: com.lingshu.api.DiffFile,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val statusLabel = when (file.status) {
+        "untracked" -> "新文件"
+        "added" -> "新增"
+        "modified" -> "修改"
+        "deleted" -> "删除"
+        "renamed" -> "重命名"
+        else -> file.status
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clickable(onClick = onToggle)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = file.path,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (expanded) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = file.diff.ifBlank { "（无 diff 内容）" },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                )
             }
         }
     }
@@ -926,6 +1051,7 @@ fun formatEventKind(kind: String): String = when (kind) {
     "approval_resolved" -> "批准已响应"
     "done" -> "完成"
     "error" -> "错误"
+    "interrupted" -> "已中断"
     "delta" -> "输出"
     else -> kind
 }

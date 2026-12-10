@@ -96,6 +96,21 @@ data class SetModelRequest(
     val model: String
 )
 
+// 工作区改动（与电脑端 /v1/workspace/diff 共用）
+data class WorkspaceDiffResponse(
+    val workdir: String,
+    @SerializedName("is_git") val isGit: Boolean = false,
+    val files: List<DiffFile> = emptyList(),
+    val error: String? = null
+)
+
+data class DiffFile(
+    val path: String,
+    val status: String,
+    val staged: Boolean = false,
+    val diff: String = ""
+)
+
 // 通用错误响应
 data class ErrorResponse(
     val error: String
