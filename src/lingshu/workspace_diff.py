@@ -12,20 +12,25 @@ _MAX_UNTRACKED_BYTES = 256_000
 
 
 def collect_workspace_diff(workdir: Path) -> dict[str, Any]:
-    """返回 Codex 式审阅数据：files[{path,status,staged,diff}]。"""
-    root = Path(workdir).expanduser().resolve()
+    """返回 Codex 式审阅数据：files[{path,status,staged,diff}]。
+
+    workdir 可以是仓库根或其子目录；改动按仓库根列出整个工作区。
+    """
+    start = Path(workdir).expanduser().resolve()
     payload: dict[str, Any] = {
-        "workdir": str(root),
+        "workdir": str(start),
         "is_git": False,
         "files": [],
         "error": None,
     }
-    if not (root / ".git").exists():
+    repo_root = _git_toplevel(start)
+    if repo_root is None:
         payload["error"] = "当前工作目录不是 git 仓库"
         return payload
     payload["is_git"] = True
+    payload["git_root"] = str(repo_root)
 
-    code, out, err = _run_git(root, ["status", "--porcelain=v1", "-uall"])
+    code, out, err = _run_git(repo_root, ["status", "--porcelain=v1", "-uall"])
     if code != 0:
         payload["error"] = (err or out or "git status 失败").strip()
         return payload
@@ -44,7 +49,7 @@ def collect_workspace_diff(workdir: Path) -> dict[str, Any]:
         seen.add(path)
         if len(files) >= _MAX_FILES:
             break
-        diff_text = _file_diff(root, path, entry["status"])
+        diff_text = _file_diff(repo_root, path, entry["status"])
         files.append(
             {
                 "path": path,
@@ -56,6 +61,20 @@ def collect_workspace_diff(workdir: Path) -> dict[str, Any]:
 
     payload["files"] = files
     return payload
+
+
+def _git_toplevel(start: Path) -> Path | None:
+    """用 git rev-parse --show-toplevel 解析仓库根；不在任何仓库内则返回 None。"""
+    code, out, _err = _run_git(start, ["rev-parse", "--show-toplevel"])
+    if code != 0:
+        return None
+    top = (out or "").strip()
+    if not top:
+        return None
+    try:
+        return Path(top).resolve()
+    except OSError:
+        return None
 
 
 def _parse_status_line(line: str) -> dict[str, Any] | None:

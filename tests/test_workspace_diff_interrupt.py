@@ -70,6 +70,68 @@ def test_collect_workspace_diff_includes_untracked_and_modified(tmp_path: Path) 
     assert "--- /dev/null" in by_path["new_file.py"]["diff"] or "new file" in by_path["new_file.py"]["diff"]
 
 
+def test_collect_workspace_diff_from_subdirectory(tmp_path: Path) -> None:
+    """工作目录是仓库子目录时，仍应按仓库根列出改动（含未跟踪）。"""
+    _git_init(tmp_path)
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "sub.txt").write_text("old\n", encoding="utf-8")
+    subprocess.run(["git", "add", "backend/sub.txt"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add backend"], cwd=tmp_path, check=True, capture_output=True)
+
+    (backend / "sub.txt").write_text("new\n", encoding="utf-8")
+    (backend / "new.txt").write_text("fresh\n", encoding="utf-8")
+
+    # 子目录下没有 .git，旧逻辑会误判
+    assert not (backend / ".git").exists()
+
+    payload = collect_workspace_diff(backend)
+    assert payload["is_git"] is True
+    assert payload["error"] is None
+    assert Path(payload["git_root"]).resolve() == tmp_path.resolve()
+    by_path = {f["path"]: f for f in payload["files"]}
+    assert "backend/sub.txt" in by_path
+    assert by_path["backend/sub.txt"]["status"] == "modified"
+    assert "new" in by_path["backend/sub.txt"]["diff"]
+    assert "backend/new.txt" in by_path
+    assert by_path["backend/new.txt"]["status"] == "untracked"
+    assert "fresh" in by_path["backend/new.txt"]["diff"]
+
+
+def test_collect_workspace_diff_outside_git(tmp_path: Path) -> None:
+    plain = tmp_path / "nogit"
+    plain.mkdir()
+    (plain / "a.txt").write_text("x\n", encoding="utf-8")
+    payload = collect_workspace_diff(plain)
+    assert payload["is_git"] is False
+    assert payload["files"] == []
+    assert "不是 git 仓库" in (payload["error"] or "")
+
+
+def test_git_status_and_diff_tools_work_in_subdirectory(tmp_path: Path) -> None:
+    import json
+
+    from lingshu.tools import build_registry
+    from lingshu.tools.base import ToolContext
+
+    _git_init(tmp_path)
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    (sub / "a.py").write_text("1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/a.py"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "pkg"], cwd=tmp_path, check=True, capture_output=True)
+    (sub / "a.py").write_text("2\n", encoding="utf-8")
+
+    ctx = ToolContext(workdir=sub, auto_approve=True)
+    registry = build_registry()
+    status = json.loads(registry.execute(ctx, "git_status", {}))
+    assert status["ok"] is True
+    assert "a.py" in status["output"] or "pkg/a.py" in status["output"]
+    diff = json.loads(registry.execute(ctx, "git_diff", {}))
+    assert diff["ok"] is True
+    assert "2" in diff["output"] or "+2" in diff["output"]
+
+
 def test_workspace_diff_http_endpoint(hub_server) -> None:
     hub, base, _port, workdir = hub_server
     (workdir / "extra.md").write_text("# extra\n", encoding="utf-8")

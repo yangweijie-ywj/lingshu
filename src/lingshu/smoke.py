@@ -69,6 +69,19 @@ def smoke_test() -> bool:
             print("❌ 未跟踪文件 diff 未包含文件内容")
             return False
 
+        # 子目录工作区：没有本地 .git，仍应解析到仓库根并列出改动
+        sub = workdir / "backend"
+        sub.mkdir()
+        (sub / "nested.txt").write_text("nested\n", encoding="utf-8")
+        sub_diff = collect_workspace_diff(sub)
+        if not sub_diff.get("is_git"):
+            print(f"❌ 子目录 workspace_diff 失败: {sub_diff.get('error')}")
+            return False
+        sub_paths = {f["path"] for f in sub_diff.get("files") or []}
+        if "hello.txt" not in sub_paths or "backend/nested.txt" not in sub_paths:
+            print(f"❌ 子目录 diff 未列出仓库改动: {sub_paths}")
+            return False
+
         # 中断协作：should_cancel 为真时 ask 应抛 AgentInterrupted
         cancelled = Agent(
             settings,

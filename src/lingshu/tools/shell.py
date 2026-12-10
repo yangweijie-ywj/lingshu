@@ -82,8 +82,20 @@ def _git_diff(ctx: ToolContext, args: dict) -> str:
 
 
 def _git(ctx: ToolContext, argv: list[str]) -> str:
-    git_dir = ctx.workdir / ".git"
-    if not git_dir.exists():
+    # 工作目录可能是仓库子目录：用 rev-parse 判断，不要只查本地 .git
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(ctx.workdir),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError:
+        return err("未找到 git 可执行文件")
+    except subprocess.TimeoutExpired:
+        return err("git 命令超时")
+    if probe.returncode != 0 or not (probe.stdout or "").strip():
         return err("当前工作目录不是 git 仓库")
     try:
         completed = subprocess.run(
